@@ -34,9 +34,7 @@ pub fn render_into(
     icons: &SharedIcons,
     show_icons: bool,
 ) -> Option<()> {
-    let len = phys_w
-        .checked_mul(phys_h)
-        .and_then(|n| n.checked_mul(4))? as usize;
+    let len = phys_w.checked_mul(phys_h).and_then(|n| n.checked_mul(4))? as usize;
     scratch.resize(len, 0);
     // `Vec::resize` keeps the previous bytes; `Pixmap::from_vec` does not
     // zero them either. Regions the painter does not touch (transparent
@@ -44,8 +42,10 @@ pub fn render_into(
     // ghost into the new frame, which looks like corrupted output whenever
     // content moves — floating windows are the most visible case.
     scratch.fill(0);
-    let mut pixmap =
-        Pixmap::from_vec(std::mem::take(scratch), tiny_skia::IntSize::from_wh(phys_w, phys_h)?)?;
+    let mut pixmap = Pixmap::from_vec(
+        std::mem::take(scratch),
+        tiny_skia::IntSize::from_wh(phys_w, phys_h)?,
+    )?;
     let s = Transform::from_scale(scale, scale);
     let log_w = phys_w as f32 / scale;
     let log_h = phys_h as f32 / scale;
@@ -79,7 +79,7 @@ pub fn render_into(
 
     // tiny-skia is RGBA; wl_shm ARGB8888 wants BGRA.
     let mut data = pixmap.take();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     *scratch = data;
@@ -92,12 +92,7 @@ pub fn render_into(
 /// `None` means the frames are pixel-identical and nothing needs to be
 /// redrawn or damaged. A missing or differently-sized `prev` yields the full
 /// rectangle, so a fresh surface or a resize always re-uploads everything.
-pub fn diff_bbox(
-    prev: &[u8],
-    next: &[u8],
-    w: u32,
-    h: u32,
-) -> Option<(u32, u32, u32, u32)> {
+pub fn diff_bbox(prev: &[u8], next: &[u8], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
     if prev.len() != next.len() || prev.is_empty() {
         return Some((0, 0, w, h));
     }
@@ -107,12 +102,21 @@ pub fn diff_bbox(
     let mut max_y = 0u32;
     let mut changed = false;
     let stride = w as usize * 4;
-    for y in 0..h as usize {
-        let row = y * stride;
-        for x in 0..w as usize {
-            let i = row + x * 4;
-            let a = u32::from_ne_bytes([prev[i], prev[i + 1], prev[i + 2], prev[i + 3]]);
-            let b = u32::from_ne_bytes([next[i], next[i + 1], next[i + 2], next[i + 3]]);
+    for (y, (prow, nrow)) in prev
+        .chunks_exact(stride)
+        .zip(next.chunks_exact(stride))
+        .enumerate()
+    {
+        if prow == nrow {
+            continue; // identical row: memcmp beats per-pixel walking
+        }
+        for (x, (a, b)) in prow
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(nrow.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
             if a != b {
                 changed = true;
                 let (px, py) = (x as u32, y as u32);
@@ -235,7 +239,8 @@ fn draw_all(
             }
             // The highlight hugs this row's content so it can never drift
             // away from the tiles it marks.
-            let rect = rect_min(PADDING, y, row_w, row_h);
+            let (hx, hy, hw, hh) = snap_dev(PADDING, y, row_w, row_h, scale_of(s));
+            let rect = rect_min(hx, hy, hw, hh);
             let path = rounded_rect(rect, cfg.border_radius as f32);
             pix.stroke_path(
                 &path,
@@ -250,7 +255,8 @@ fn draw_all(
         }
 
         if r.row.has_content() {
-            let clip = rect_min(PADDING, y, inner_w, row_h);
+            let (cx, cy, cw, ch) = snap_dev(PADDING, y, inner_w, row_h, scale_of(s));
+            let clip = rect_min(cx, cy, cw, ch);
             for t in &r.row.tiles {
                 let x = PADDING + t.x as f32 * rk;
                 let ty = y + t.y as f32 * rk;
@@ -298,6 +304,10 @@ fn draw_tile(
         (w - gap * 2.0).max(1.0),
         (h - gap * 2.0).max(1.0),
     );
+    {
+        let (sx, sy, sw, sh) = snap_dev(x, y, w, h, scale_of(s));
+        (x, y, w, h) = (sx, sy, sw, sh);
+    }
     if let Some(c) = clip {
         // Cheap rect clipping instead of a full mask: the "clip" is always a
         // plain rectangle here, so intersect before rasterizing.
@@ -378,6 +388,22 @@ fn scale_of(s: Transform) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Snap a rectangle's edges to whole device pixels.
+///
+/// Windows move through the minimap at ~1/10th of their real speed, so most
+/// animation frames shift tiles by well under a device pixel. Unsnapped, that
+/// motion re-rasterizes anti-aliased edges differently every frame and forces
+/// a commit (and a compositor re-composite) for an invisible change; snapped,
+/// such frames come out pixel-identical and the frame diff drops them.
+pub(crate) fn snap_dev(x: f32, y: f32, w: f32, h: f32, scale: f32) -> (f32, f32, f32, f32) {
+    let s = scale.max(1.0);
+    let x0 = (x * s).round() / s;
+    let y0 = (y * s).round() / s;
+    let x1 = ((x + w) * s).round().max(x0 * s + 1.0) / s;
+    let y1 = ((y + h) * s).round().max(y0 * s + 1.0) / s;
+    (x0, y0, x1 - x0, y1 - y0)
 }
 
 fn set_paint_color(paint: &mut Paint, r: f32, g: f32, b: f32, a: f32) {
@@ -508,7 +534,7 @@ mod tests {
         assert_eq!(data.len(), 200 * 200 * 4);
         // With show_icons=false, tiles draw colored rects: at least one pixel
         // must be non-transparent.
-        assert!(data.chunks_exact(4).any(|px| px[3] != 0));
+        assert!(data.as_chunks::<4>().0.iter().any(|px| px[3] != 0));
 
         // Icon mode with an unresolvable app_id filters the row to empty.
         let row = layout::build_row(ws, &snap.state.windows.windows, None, None, Some(&icons));
@@ -866,8 +892,13 @@ mod tests {
         let ws2 = snap.state.workspaces.workspaces.get(&2).unwrap();
 
         // First frame: float near the top of workspace 2.
-        snap.state.windows.windows.get_mut(&21).unwrap()
-            .layout.tile_pos_in_workspace_view = Some((50.0, 10.0));
+        snap.state
+            .windows
+            .windows
+            .get_mut(&21)
+            .unwrap()
+            .layout
+            .tile_pos_in_workspace_view = Some((50.0, 10.0));
         {
             let rows = [
                 RowView {
@@ -897,8 +928,13 @@ mod tests {
         let row2_tiled_left = row_tile_left(&scratch, 150, 150).expect("row 2 tiled tile");
 
         // Second frame: float dragged far down, well beyond the tiled area.
-        snap.state.windows.windows.get_mut(&21).unwrap()
-            .layout.tile_pos_in_workspace_view = Some((50.0, 8000.0));
+        snap.state
+            .windows
+            .windows
+            .get_mut(&21)
+            .unwrap()
+            .layout
+            .tile_pos_in_workspace_view = Some((50.0, 8000.0));
         {
             let rows = [
                 RowView {
@@ -1006,6 +1042,97 @@ mod tests {
         assert!(
             !tile_at(&scratch, 200, 110, 110),
             "moved tile must not ghost at its old position"
+        );
+    }
+
+    #[test]
+    fn iconless_windows_fall_back_to_rectangles() {
+        // Default config: a window whose icon cannot be resolved still gets a
+        // tile drawn as a plain rectangle, so no window can ever silently
+        // disappear from the map (the "emacs is missing" case).
+        let mut snap = Snapshot::default();
+        snap.state
+            .workspaces
+            .workspaces
+            .insert(1, ws(1, true, true));
+        snap.state
+            .windows
+            .windows
+            .insert(10, test_window(10, 1, 1, 1, 800.0, 600.0, 0.0));
+
+        let ws = snap.state.workspaces.workspaces.get(&1).unwrap();
+        let icons = Arc::new(Mutex::new(IconCache::default())); // nothing resolves
+        let row = layout::build_row(ws, &snap.state.windows.windows, None, None, None);
+        assert!(row.has_content(), "fallback mode keeps iconless windows");
+
+        let cfg = Config::default();
+        let mut scratch = Vec::new();
+        render_into(
+            &mut scratch,
+            200,
+            100,
+            1.0,
+            &cfg.appearance,
+            "current",
+            Some(&row),
+            &[],
+            &icons,
+            true,
+        )
+        .expect("render should succeed");
+        assert!(
+            scratch.as_chunks::<4>().0.iter().any(|px| px[3] != 0),
+            "iconless tile must draw as a plain rectangle"
+        );
+    }
+
+    #[test]
+    fn sub_pixel_motion_rasterizes_identically() {
+        // A tile moving by well under a device pixel must produce a
+        // pixel-identical frame so the commit (and the compositor
+        // re-composite) is skipped entirely.
+        let mut snap = Snapshot::default();
+        snap.state
+            .workspaces
+            .workspaces
+            .insert(1, ws(1, true, true));
+        let mut win = test_window(10, 1, 1, 1, 300.0, 200.0, 0.0);
+        win.layout.pos_in_scrolling_layout = None;
+        win.layout.tile_pos_in_workspace_view = Some((100.0, 100.0));
+        snap.state.windows.windows.insert(10, win);
+
+        let cfg = Config::default();
+        let icons = Arc::new(Mutex::new(IconCache::default()));
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for (scratch, vx) in [(&mut a, 100.0_f64), (&mut b, 100.3_f64)] {
+            snap.state
+                .windows
+                .windows
+                .get_mut(&10)
+                .unwrap()
+                .layout
+                .tile_pos_in_workspace_view = Some((vx, 100.0));
+            let ws = snap.state.workspaces.workspaces.get(&1).unwrap();
+            let row = layout::build_row(ws, &snap.state.windows.windows, None, None, None);
+            render_into(
+                scratch,
+                200,
+                200,
+                1.0,
+                &cfg.appearance,
+                "current",
+                Some(&row),
+                &[],
+                &icons,
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            diff_bbox(&a, &b, 200, 200),
+            None,
+            "sub-pixel tile motion must not change any pixel"
         );
     }
 

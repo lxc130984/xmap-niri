@@ -35,11 +35,7 @@ pub struct Snapshot {
 pub type Shared = Arc<RwLock<Snapshot>>;
 
 /// Spawn the IPC thread. It reconnects automatically if niri restarts.
-pub fn spawn_ipc_thread(
-    shared: Shared,
-    tx: Sender<UiMsg>,
-    icons: SharedIcons,
-) -> Result<()> {
+pub fn spawn_ipc_thread(shared: Shared, tx: Sender<UiMsg>, icons: SharedIcons) -> Result<()> {
     thread::Builder::new()
         .name("nirimap-ipc".into())
         .spawn(move || {

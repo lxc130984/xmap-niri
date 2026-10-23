@@ -17,7 +17,7 @@ use wayland_client::protocol::{
     wl_shm::{Format, WlShm},
     wl_shm_pool::WlShmPool,
 };
-use wayland_client::{QueueHandle, Proxy};
+use wayland_client::{Proxy, QueueHandle};
 
 use crate::app::App;
 
@@ -36,13 +36,7 @@ struct ShmBuffer {
 }
 
 impl ShmBuffer {
-    fn create(
-        w: u32,
-        h: u32,
-        shm: &WlShm,
-        qh: &QueueHandle<App>,
-        id: u64,
-    ) -> Result<Self> {
+    fn create(w: u32, h: u32, shm: &WlShm, qh: &QueueHandle<App>, id: u64) -> Result<Self> {
         let size = (w as usize) * (h as usize) * 4;
         let file = make_memfd()?;
         file.set_len(size as u64)?;

@@ -198,6 +198,20 @@ fn desktop_icon_name(path: &Path) -> Option<String> {
     None
 }
 
+/// XDG data dirs, defaulting per spec when unset *or empty*. A session that
+/// exports `XDG_DATA_DIRS=` (set but empty) must still search /usr/share —
+/// treating empty as "no dirs" hides every system-installed icon.
+fn xdg_data_dirs() -> Vec<PathBuf> {
+    let raw = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    raw.split(':')
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn applications_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -209,10 +223,8 @@ fn applications_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(xdg).join("applications"));
         }
     }
-    let data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for dir in data_dirs.split(':').filter(|s| !s.is_empty()) {
-        dirs.push(PathBuf::from(dir).join("applications"));
+    for dir in xdg_data_dirs() {
+        dirs.push(dir.join("applications"));
     }
     dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
     dirs.sort();
@@ -244,10 +256,8 @@ fn find_icon_file(icon: &str) -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         bases.push(PathBuf::from(&home).join(".local/share/icons"));
     }
-    let data_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for dir in data_dirs.split(':').filter(|s| !s.is_empty()) {
-        bases.push(PathBuf::from(dir).join("icons"));
+    for dir in xdg_data_dirs() {
+        bases.push(dir.join("icons"));
     }
     bases.push(PathBuf::from("/usr/share/pixmaps"));
     if let Some(home) = std::env::var_os("HOME") {
@@ -449,8 +459,13 @@ pub fn draw_icon(pix: &mut Pixmap, icon: &Pixmap, scale: f32, x: f32, y: f32, w:
     if dw < 1.0 || dh < 1.0 {
         return;
     }
-    let dx = x + (w - dw) / 2.0;
-    let dy = y + (h - dh) / 2.0;
+    // Snap the origin to whole device pixels: tiles move sub-pixel during
+    // animations and unsnapped origins would re-rasterize (and force a
+    // commit) every frame. Size stays at k so the aspect ratio never wobbles;
+    // dw/dh are stable frame-to-frame because the tile rect is snapped.
+    let s = scale.max(1.0);
+    let dx = ((x + (w - dw) / 2.0) * s).round() / s;
+    let dy = ((y + (h - dh) / 2.0) * s).round() / s;
     let paint = PixmapPaint {
         quality: FilterQuality::Bilinear,
         ..Default::default()

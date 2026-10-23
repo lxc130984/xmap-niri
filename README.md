@@ -16,8 +16,10 @@ rest of the time.
 - Follows the focused output, tracks output scale and window positions in real
   time through the niri IPC event stream.
 - **Desktop icons**: window tiles can show the app's .desktop icon (PNG or
-  SVG) instead of a plain rectangle; windows without a resolvable icon are
-  skipped. Icons are resolved lazily once per app and cached.
+  SVG) instead of a plain rectangle. Icons are resolved lazily once per app
+  and cached; windows whose icon cannot be resolved fall back to a plain
+  rectangle (set `skip_windows_without_icons = true` to hide them instead), so
+  every window is always represented on the map.
 - **Last-focus marker**: in "all" mode, each workspace's last-focused window
   is outlined with a distinct border colour, so you can spot where you left
   off in every workspace at a glance.
@@ -41,10 +43,16 @@ rest of the time.
   oversized buffers are reclaimed when the widget shrinks.
 - **No per-frame allocation in the hot path.** The render pixmap is a reused
   scratch buffer, so steady-state redraws allocate nothing.
-- **Commit rate capped at ~30 fps.** Continuous event streams (window drags,
+- **Commit rate capped, config-side.** Continuous event streams (window drags,
   layout animations) cannot force the compositor to re-composite the minimap
-  faster than every 33 ms; a one-shot timer guarantees the final state of a
+  faster than `display.max_fps` (default 30); size requests and frame commits
+  share the same cap, and a one-shot timer guarantees the final state of a
   burst is still drawn.
+- **Device-pixel snapping.** Tiles move through the minimap at ~1/10th of
+  their real speed, so most animation frames shift content by less than a
+  device pixel. Rectangles are snapped to whole device pixels, which makes
+  such frames pixel-identical — the frame diff then drops the commit (and the
+  compositor re-composite) entirely.
 - **Icon lookup is cached.** Each `app_id` is resolved at most once (misses
   included), off the render thread; steady-state drawing is one hash lookup
   and a small scaled blit per window.
@@ -80,13 +88,15 @@ height = 100            # height of one workspace row (logical px)
 anchor = "top-right"    # top-left | top-center | top-right | bottom-left | ...
 mode = "current"        # "current" or "all"
 follow_focus = true
+max_fps = 30            # commit cap; lower (15, 10) to trade smoothness for GPU
 
 [appearance]
 background = "#1e1e2e"
 window_color = "#45475a"
 focused_color = "#89b4fa"
 window_opacity = 0.7
-show_icons = true        # draw .desktop icons in tiles; skip icon-less windows
+show_icons = true        # draw .desktop icons in tiles
+skip_windows_without_icons = false  # false = icon-less windows draw as rects
 active_window_border_color = "#f38ba8"  # last-focused window outline
 active_window_border_width = 2
 ```

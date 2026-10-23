@@ -38,10 +38,12 @@ use crate::ipc::{Shared, Snapshot, UiMsg};
 use crate::shm::BufferPool;
 use crate::{layout, render, signature};
 
-/// Minimum interval between surface commits. During continuous events (e.g.
+/// Default maximum rate of surface commits. During continuous events (e.g.
 /// dragging a window) niri streams state changes every frame; capping the
-/// minimap at ~30 fps halves the compositor work without visible lag.
-const REDRAW_MIN_INTERVAL: Duration = Duration::from_millis(33);
+/// minimap commits halves the compositor work without visible lag. The
+/// actual value comes from `display.max_fps`; this is only the fallback for
+/// a missing/absurd config.
+const DEFAULT_COMMIT_INTERVAL: Duration = Duration::from_millis(33);
 
 pub struct App {
     qh: QueueHandle<App>,
@@ -82,11 +84,11 @@ pub struct App {
     /// Bumped on every surface recreate so a fresh surface always gets a
     /// buffer, even when its content would otherwise be "unchanged".
     surface_generation: u64,
-    /// Timestamp of the last committed frame, for redraw throttling.
-    last_draw_at: Option<Instant>,
-    /// A deferred-redraw timer is already armed.
-    deferred_redraw: bool,
-    /// Handle used to arm the one-shot deferred-redraw timer.
+    /// Timestamp of the last commit (size request or frame), throttling both.
+    last_commit_at: Option<Instant>,
+    /// A deferred-commit timer is already armed.
+    deferred_commit: bool,
+    /// Handle used to arm the one-shot deferred-commit timer.
     loop_handle: LoopHandle<'static, App>,
 
     focused_output_name: Option<String>,
@@ -154,8 +156,8 @@ impl App {
             needed_phys: (0, 0),
             last_sig: 0,
             surface_generation: 0,
-            last_draw_at: None,
-            deferred_redraw: false,
+            last_commit_at: None,
+            deferred_commit: false,
             loop_handle,
             focused_output_name: None,
             viewport_width: 1920.0,
@@ -200,15 +202,24 @@ impl App {
     fn on_state_changed(&mut self) {
         self.update_focused_output();
         self.update_viewport();
+        self.prune_view_cache();
 
         // Cheap content check first: most niri events (urgency, focus
         // timestamps, keyboard layout churn) do not change anything we draw,
         // so they must not cost a layout pass or a redraw.
         if self.compute_signature() != self.last_sig {
             self.dirty = true;
-            self.update_desired_size();
             self.pump();
         }
+    }
+
+    /// Drop viewport-offset cache entries of workspaces that no longer exist,
+    /// so the cache never outgrows the live set.
+    fn prune_view_cache(&self) {
+        let shared = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        self.view_left_cache
+            .borrow_mut()
+            .retain(|id, _| shared.state.workspaces.workspaces.contains_key(id));
     }
 
     fn on_config_reload(&mut self) {
@@ -229,7 +240,6 @@ impl App {
             self.recreate_overlay();
         }
         self.dirty = true;
-        self.update_desired_size();
         self.pump();
     }
 
@@ -299,9 +309,12 @@ impl App {
         log::info!("layer surface created; requesting size");
         self.update_surface_scale();
         surface.set_buffer_scale(self.surface_scale.max(1));
+        // A fresh surface starts unthrottled so its first frame goes out with
+        // the next configure instead of after the commit interval.
+        self.last_commit_at = None;
         // First commit without a buffer: the compositor replies with a
         // configure event before we are allowed to attach one.
-        self.update_desired_size();
+        self.request_size_now();
     }
 
     fn update_focused_output(&mut self) {
@@ -388,12 +401,14 @@ impl App {
     }
 
     /// Build the minimap row for one workspace, feeding and updating the
-    /// per-workspace viewport-offset cache.
+    /// per-workspace viewport-offset cache. Windows without a resolvable icon
+    /// are dropped only in icons-only mode (`skip_windows_without_icons`);
+    /// otherwise they stay in the geometry and are drawn as plain rects.
     fn row_for_workspace(
         &self,
         shared: &Snapshot,
         ws: &niri_ipc::Workspace,
-        show_icons: bool,
+        skip_unresolved: bool,
     ) -> layout::Row {
         let prev = self.view_left_cache.borrow().get(&ws.id).copied();
         let row = layout::build_row(
@@ -401,7 +416,7 @@ impl App {
             &shared.state.windows.windows,
             layout::workspace_viewport_width(&shared.outputs, ws),
             prev,
-            show_icons.then_some(&self.icons),
+            skip_unresolved.then_some(&self.icons),
         );
         if let Some(vl) = row.view_left {
             self.view_left_cache.borrow_mut().insert(ws.id, vl);
@@ -409,9 +424,14 @@ impl App {
         row
     }
 
+    /// Whether layout rows should drop windows whose icon cannot be resolved.
+    fn skip_unresolved(&self, cfg: &Config) -> bool {
+        cfg.appearance.show_icons && cfg.appearance.skip_windows_without_icons
+    }
+
     fn compute_desired_size(&self) -> (u32, u32) {
         let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
-        let show_icons = cfg.appearance.show_icons;
+        let skip_unresolved = self.skip_unresolved(&cfg);
         let height = cfg.display.height.clamp(8, 2048);
         let max_w = (self.viewport_width * cfg.display.max_width_percent as f32)
             .clamp(8.0, self.viewport_width)
@@ -433,7 +453,7 @@ impl App {
 
             let rows: Vec<layout::Row> = ws_list
                 .iter()
-                .map(|ws| self.row_for_workspace(&shared, ws, show_icons))
+                .map(|ws| self.row_for_workspace(&shared, ws, skip_unresolved))
                 .collect();
 
             // Tiled rows share one scale (tallest tiled column); floating
@@ -469,10 +489,9 @@ impl App {
                 .min(max_w);
             (w as u32, h as u32)
         } else {
-            let focused =
-                layout::focused_workspace(&shared.state).map(|ws| {
-                    self.row_for_workspace(&shared, ws, show_icons)
-                });
+            let skip_unresolved = self.skip_unresolved(&cfg);
+            let focused = layout::focused_workspace(&shared.state)
+                .map(|ws| self.row_for_workspace(&shared, ws, skip_unresolved));
             let mut w = height as f32;
             if let Some(row) = focused {
                 if row.scale_h() > 0.0 {
@@ -484,69 +503,104 @@ impl App {
         }
     }
 
-    fn update_desired_size(&mut self) {
+    /// Minimum interval between any two surface commits, from `max_fps`.
+    fn commit_interval(&self) -> Duration {
+        let fps = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .display
+            .max_fps;
+        if !(1.0..=144.0).contains(&fps) {
+            return DEFAULT_COMMIT_INTERVAL;
+        }
+        Duration::from_secs_f64(1.0 / fps)
+    }
+
+    /// Request the current desired size right now, bypassing the commit
+    /// throttle. Only for a fresh layer surface, whose very first commit must
+    /// carry a size or the compositor rejects it.
+    fn request_size_now(&mut self) {
         let Some(overlay) = self.overlay.as_ref() else {
             return;
         };
         let (w, h) = self.compute_desired_size();
         let (w, h) = (w.clamp(8, 4096), h.clamp(8, 4096));
-        // A fresh layer surface must receive its size before its first
-        // commit, so never skip the initial request even when the dimensions
-        // happen to match.
-        if !self.size_requested || (w, h) != self.desired_size {
-            self.desired_size = (w, h);
-            self.size_requested = true;
-            self.size_pending = true;
-            overlay.layer.set_size(w, h);
-            overlay.surface.commit();
-        }
+        self.desired_size = (w, h);
+        self.size_requested = true;
+        self.size_pending = true;
+        overlay.layer.set_size(w, h);
+        overlay.surface.commit();
     }
 
-    /// Redraw now if possible; otherwise wait for the next frame callback,
-    /// configure event or buffer release. Redraws whose content is identical
-    /// to the last committed frame are skipped.
+    /// Commit now if possible: first a pending size request, then a pending
+    /// frame. Every commit — size or frame — makes the compositor re-composite
+    /// the output, so they share one rate limit. Redraws whose content is
+    /// identical to the last committed frame are dropped by the pixel diff.
     fn pump(&mut self) {
+        if self.overlay.is_none() {
+            return;
+        }
+        // Nothing pending: checked before the throttle so the frame-done that
+        // follows every commit neither arms a dead timer nor pays a layout
+        // pass. Safe because every path that can change the desired size also
+        // sets `dirty` (the signature covers all size-affecting inputs).
         if !self.dirty {
             return;
         }
         if self.frame_cb.is_some() || self.configured.is_none() || self.size_pending {
             return;
         }
+        if self.size_requested
+            && self
+                .last_commit_at
+                .is_some_and(|t| t.elapsed() < self.commit_interval())
+        {
+            self.defer_commit();
+            return;
+        }
+
+        // Size phase: content-driven resizes (window opened/closed/moved)
+        // also force compositor work, so they ride the same throttle.
+        let (w, h) = self.compute_desired_size();
+        let (w, h) = (w.clamp(8, 4096), h.clamp(8, 4096));
+        if !self.size_requested || (w, h) != self.desired_size {
+            self.desired_size = (w, h);
+            self.size_requested = true;
+            self.size_pending = true;
+            if let Some(o) = self.overlay.as_ref() {
+                o.layer.set_size(w, h);
+                o.surface.commit();
+                self.last_commit_at = Some(Instant::now());
+            }
+            return; // the ack'd configure triggers the draw
+        }
+
         let sig = self.compute_signature();
         if sig != 0 && sig == self.last_sig {
             // Nothing the compositor sees would change; drop the redraw.
             self.dirty = false;
             return;
         }
-        // Cap the commit rate so continuous event streams (window drags,
-        // layout animations) do not force the compositor to re-composite the
-        // minimap every frame.
-        if self
-            .last_draw_at
-            .is_some_and(|t| t.elapsed() < REDRAW_MIN_INTERVAL)
-        {
-            self.defer_draw();
-            return;
-        }
         self.draw(sig);
     }
 
-    /// Arm a one-shot timer that retries the pending redraw after the
+    /// Arm a one-shot timer that retries the pending commit after the
     /// throttle interval, so the final state of a burst of events is always
-    /// drawn even when the burst ends mid-interval.
-    fn defer_draw(&mut self) {
-        if self.deferred_redraw {
+    /// committed even when the burst ends mid-interval.
+    fn defer_commit(&mut self) {
+        if self.deferred_commit {
             return;
         }
-        self.deferred_redraw = true;
-        let _ = self.loop_handle.insert_source(
-            Timer::from_duration(REDRAW_MIN_INTERVAL),
-            |_, _, app| {
-                app.deferred_redraw = false;
+        self.deferred_commit = true;
+        let interval = self.commit_interval();
+        let _ = self
+            .loop_handle
+            .insert_source(Timer::from_duration(interval), |_, _, app| {
+                app.deferred_commit = false;
                 app.pump();
                 TimeoutAction::Drop
-            },
-        );
+            });
     }
 
     fn draw(&mut self, sig: u64) {
@@ -565,6 +619,7 @@ impl App {
         let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
         let mode = cfg.display.mode.clone();
         let appearance = cfg.appearance.clone();
+        let skip_unresolved = self.skip_unresolved(&cfg);
         drop(cfg);
 
         let rows: Vec<render::RowView>;
@@ -577,15 +632,14 @@ impl App {
                     .iter()
                     .map(|ws| render::RowView {
                         is_active: ws.is_active,
-                        row: self.row_for_workspace(&shared, ws, appearance.show_icons),
+                        row: self.row_for_workspace(&shared, ws, skip_unresolved),
                     })
                     .collect();
                 focused = None;
             } else {
                 rows = Vec::new();
-                focused = layout::focused_workspace(&shared.state).map(|ws| {
-                    self.row_for_workspace(&shared, ws, appearance.show_icons)
-                });
+                focused = layout::focused_workspace(&shared.state)
+                    .map(|ws| self.row_for_workspace(&shared, ws, skip_unresolved));
             }
         }
 
@@ -626,7 +680,8 @@ impl App {
             if full_frame {
                 self.pool.copy_pixels(i, &self.render_scratch);
             } else {
-                self.pool.copy_region(i, &self.render_scratch, phys_w, dx, dy, dw, dh);
+                self.pool
+                    .copy_region(i, &self.render_scratch, phys_w, dx, dy, dw, dh);
             }
             let buffer = self.pool.buffer(i);
             surface.attach(Some(&buffer), 0, 0);
@@ -651,7 +706,7 @@ impl App {
             self.last_committed.copy_from_slice(&self.render_scratch);
             self.last_sig = sig;
             self.dirty = false;
-            self.last_draw_at = Some(Instant::now());
+            self.last_commit_at = Some(Instant::now());
             log::debug!("buffer committed");
         } else {
             // All buffers are with the compositor; stay dirty and let a
@@ -671,12 +726,7 @@ impl App {
 
     fn on_frame_done(&mut self, proxy: &WlCallback) {
         // Ignore callbacks from surfaces destroyed during a recreate.
-        if self
-            .frame_cb
-            .as_ref()
-            .map(|cb| cb.id() == proxy.id())
-            != Some(true)
-        {
+        if self.frame_cb.as_ref().map(|cb| cb.id() == proxy.id()) != Some(true) {
             return;
         }
         log::debug!("frame callback done");
@@ -685,7 +735,8 @@ impl App {
     }
 
     fn on_buffer_release(&mut self, proxy: &WlBuffer) {
-        self.pool.release(proxy.id().protocol_id(), self.needed_phys);
+        self.pool
+            .release(proxy.id().protocol_id(), self.needed_phys);
         if self.dirty {
             self.pump();
         }
@@ -840,12 +891,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
                 // after a recreate; ignore stale events so they can neither
                 // clear the new surface's size state nor trigger requests on
                 // a destroyed object.
-                if state
-                    .overlay
-                    .as_ref()
-                    .map(|o| o.layer.id() == proxy.id())
-                    != Some(true)
-                {
+                if state.overlay.as_ref().map(|o| o.layer.id() == proxy.id()) != Some(true) {
                     debug!("ignoring configure from a stale layer surface");
                     return;
                 }

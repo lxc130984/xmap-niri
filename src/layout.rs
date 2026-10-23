@@ -135,8 +135,11 @@ pub fn all_rows(state: &EventStreamState) -> Vec<&Workspace> {
 /// for this workspace — is reused; `Row::view_left` then reports `None` so
 /// the caller does not overwrite its cache with a guess.
 ///
-/// When `icons` is given (icon mode), windows whose app_id has no resolvable
-/// icon are skipped, so the row geometry already reflects what will be drawn.
+/// When `icons` is given (icons-only mode: `show_icons` with
+/// `skip_windows_without_icons`), windows whose app_id has no resolvable icon
+/// are skipped, so the row geometry already reflects what will be drawn. In
+/// the default fallback mode pass `None` and every window stays in the row;
+/// iconless tiles are drawn as plain rectangles.
 pub fn build_row(
     ws: &Workspace,
     windows: &HashMap<u64, Window>,
@@ -172,16 +175,13 @@ pub fn build_row(
     // when focus is tiled, otherwise the workspace's last-focused tiled
     // column. Only columns that survive icon filtering are eligible.
     let focused_tiled_id = windows.values().find(|w| {
-        w.workspace_id == Some(ws.id)
-            && w.is_focused
-            && w.layout.pos_in_scrolling_layout.is_some()
+        w.workspace_id == Some(ws.id) && w.is_focused && w.layout.pos_in_scrolling_layout.is_some()
     });
-    let active_tiled_id = ws.active_window_id.and_then(|id| windows.get(&id)).filter(|w| {
-        w.workspace_id == Some(ws.id) && w.layout.pos_in_scrolling_layout.is_some()
-    });
-    let anchor_id = focused_tiled_id
-        .or(active_tiled_id)
-        .map(|w| w.id);
+    let active_tiled_id = ws
+        .active_window_id
+        .and_then(|id| windows.get(&id))
+        .filter(|w| w.workspace_id == Some(ws.id) && w.layout.pos_in_scrolling_layout.is_some());
+    let anchor_id = focused_tiled_id.or(active_tiled_id).map(|w| w.id);
     let mut anchor_col: Option<usize> = None;
 
     for win in windows.values() {
@@ -467,8 +467,11 @@ mod tests {
             tiled(10, 1, 1, 800.0, 600.0, true),
             floating(20, 1, 100.0, 200.0, 300.0, 200.0),
         ]);
-        windows.get_mut(&10).unwrap().layout.tile_pos_in_workspace_view =
-            Some((-200.0, 0.0)); // viewport left edge is at workspace x 200
+        windows
+            .get_mut(&10)
+            .unwrap()
+            .layout
+            .tile_pos_in_workspace_view = Some((-200.0, 0.0)); // viewport left edge is at workspace x 200
         let workspace = ws(1, Some(10));
         let row = build_row(&workspace, &windows, Some(1920.0), None, None);
         assert_eq!(float_of(&row, 300.0).x, 300.0, "200 (exact) + 100 (view x)");

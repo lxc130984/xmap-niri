@@ -43,6 +43,7 @@ pub fn content_signature(
     h.u64(cfg.appearance.window_opacity.to_bits());
     h.u64(cfg.appearance.focused_opacity.to_bits());
     h.u64(cfg.appearance.show_icons as u64);
+    h.u64(cfg.appearance.skip_windows_without_icons as u64);
     h.u64(cfg.appearance.workspace_gap.to_bits());
     h.hash(&cfg.appearance.active_workspace_border_color);
     h.u64(cfg.appearance.active_workspace_border_width.to_bits());
@@ -148,18 +149,8 @@ fn hash_window(h: &mut Fnv1a, w: &Window) {
     h.u64(w.workspace_id.unwrap_or(0));
     h.u64(w.is_focused as u64);
     h.u64(w.is_floating as u64);
-    h.u64(
-        w.layout
-            .pos_in_scrolling_layout
-            .map(|p| p.0)
-            .unwrap_or(0) as u64,
-    );
-    h.u64(
-        w.layout
-            .pos_in_scrolling_layout
-            .map(|p| p.1)
-            .unwrap_or(0) as u64,
-    );
+    h.u64(w.layout.pos_in_scrolling_layout.map(|p| p.0).unwrap_or(0) as u64);
+    h.u64(w.layout.pos_in_scrolling_layout.map(|p| p.1).unwrap_or(0) as u64);
     h.u64(w.layout.tile_size.0.to_bits());
     h.u64(w.layout.tile_size.1.to_bits());
     h.u64(w.layout.window_size.0 as u64);
@@ -270,7 +261,15 @@ mod tests {
         snap.state.windows.windows.insert(10, win(10, 1, 0.0, 0.0));
 
         let base = content_signature(
-            &cfg, 1, 1, Some((200, 100)), Some("eDP-1"), 1920.0, 1080.0, &snap.state, &snap.outputs,
+            &cfg,
+            1,
+            1,
+            Some((200, 100)),
+            Some("eDP-1"),
+            1920.0,
+            1080.0,
+            &snap.state,
+            &snap.outputs,
         );
         snap.state
             .windows
@@ -280,7 +279,15 @@ mod tests {
             .layout
             .tile_pos_in_workspace_view = Some((400.0, 300.0));
         let moved = content_signature(
-            &cfg, 1, 1, Some((200, 100)), Some("eDP-1"), 1920.0, 1080.0, &snap.state, &snap.outputs,
+            &cfg,
+            1,
+            1,
+            Some((200, 100)),
+            Some("eDP-1"),
+            1920.0,
+            1080.0,
+            &snap.state,
+            &snap.outputs,
         );
         assert_ne!(base, moved);
     }

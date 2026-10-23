@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ipc::UiMsg;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub display: DisplayConfig,
     pub appearance: AppearanceConfig,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DisplayConfig {
     /// Per-workspace row height in logical pixels.
@@ -37,6 +37,11 @@ pub struct DisplayConfig {
     pub mode: String,
     /// Follow the focused output; if false, use the first output.
     pub follow_focus: bool,
+    /// Maximum rate of surface commits (size changes and frames alike) in
+    /// frames per second. Continuous event streams (window drags, layout
+    /// animations) never make the compositor re-composite the minimap faster
+    /// than this.
+    pub max_fps: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -53,9 +58,14 @@ pub struct AppearanceConfig {
     pub window_opacity: f64,
     pub focused_opacity: f64,
     /// Draw the application's desktop icon in each window tile instead of a
-    /// plain rectangle. Windows without a resolvable icon are skipped.
+    /// plain rectangle.
     #[serde(default = "default_true")]
     pub show_icons: bool,
+    /// When true, windows whose app_id has no resolvable icon are hidden
+    /// entirely; when false (default) they fall back to a plain rectangle so
+    /// every window is always represented on the map.
+    #[serde(default)]
+    pub skip_windows_without_icons: bool,
     pub workspace_gap: f64,
     pub active_workspace_border_color: String,
     pub active_workspace_border_width: f64,
@@ -81,6 +91,7 @@ impl Default for AppearanceConfig {
             window_opacity: 0.7,
             focused_opacity: 1.0,
             show_icons: true,
+            skip_windows_without_icons: false,
             workspace_gap: 4.0,
             active_workspace_border_color: "#89b4fa".into(),
             active_workspace_border_width: 2.0,
@@ -90,22 +101,18 @@ impl Default for AppearanceConfig {
     }
 }
 
-impl Default for Config {
+impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
-            display: DisplayConfig {
-                height: 100,
-                max_width_percent: 0.5,
-                max_height_percent: 0.8,
-                anchor: "top-right".into(),
-                margin_x: 10,
-                margin_y: 10,
-                mode: "current".into(),
-                follow_focus: true,
-            },
-            appearance: AppearanceConfig {
-                ..AppearanceConfig::default()
-            },
+            height: 100,
+            max_width_percent: 0.5,
+            max_height_percent: 0.8,
+            anchor: "top-right".into(),
+            margin_x: 10,
+            margin_y: 10,
+            mode: "current".into(),
+            follow_focus: true,
+            max_fps: 30.0,
         }
     }
 }
@@ -221,6 +228,9 @@ margin_y = 10
 mode = "current"
 # Follow the focused output. When false, the first output is used.
 follow_focus = true
+# Maximum commit rate of the minimap, in frames per second. Lower it (e.g. 15
+# or 10) to save GPU/CPU at the cost of slightly choppier motion in the map.
+max_fps = 30
 
 [appearance]
 background = "#1e1e2e"
@@ -230,10 +240,14 @@ focused_color = "#89b4fa"
 border_color = "#6c7086"
 border_width = 1
 border_radius = 2
+# gap = 0 can show hairline seams between tiles (device-pixel snapping).
 gap = 2
 window_opacity = 0.7
 focused_opacity = 1.0
 show_icons = true
+# Windows without a resolvable icon: false = draw them as plain rectangles
+# (every window is always on the map), true = hide them entirely.
+skip_windows_without_icons = false
 workspace_gap = 4
 active_workspace_border_color = "#89b4fa"
 active_workspace_border_width = 2
@@ -241,3 +255,25 @@ active_workspace_border_width = 2
 active_window_border_color = "#f38ba8"
 active_window_border_width = 2
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_parse_roundtrip() {
+        let cfg = Config::default();
+        assert_eq!(cfg.display.max_fps, 30.0);
+        assert!(!cfg.appearance.skip_windows_without_icons);
+
+        let text = toml::to_string(&cfg).unwrap();
+        let re: Config = toml::from_str(&text).unwrap();
+        assert_eq!(re.display.max_fps, 30.0);
+        assert!(!re.appearance.skip_windows_without_icons);
+
+        // Partial configs fall back to the defaults for the new fields.
+        let partial = toml::from_str::<Config>("[display]\nmode = \"all\"\n").unwrap();
+        assert_eq!(partial.display.max_fps, 30.0);
+        assert!(!partial.appearance.skip_windows_without_icons);
+    }
+}
