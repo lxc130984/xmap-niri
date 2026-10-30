@@ -5,19 +5,19 @@ use std::thread;
 use anyhow::Result;
 use calloop::channel::Sender;
 use log::{info, warn};
-use notify::{RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::UiMsg;
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub display: DisplayConfig,
     pub appearance: AppearanceConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DisplayConfig {
     /// Per-workspace row height in logical pixels.
@@ -44,7 +44,7 @@ pub struct DisplayConfig {
     pub max_fps: f64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
     pub background: String,
@@ -149,6 +149,21 @@ impl Config {
     }
 }
 
+/// True when a watcher event can mean the config file's *content* changed.
+///
+/// `EventKind::Access` (open / read / close-nowrite) is "someone looked at
+/// the file", never a change — and the reload path itself reads the file, so
+/// honoring Access events creates a self-sustaining
+/// read → inotify event → reload → read loop that pins a CPU core (see
+/// CPU-SPIN-ANALYSIS.md). Everything else that names the file passes and is
+/// then mtime-gated on the consumer side.
+pub fn event_changes_config(ev: &notify::Event, path: &Path) -> bool {
+    if matches!(ev.kind, EventKind::Access(_)) {
+        return false;
+    }
+    ev.paths.iter().any(|p| p == path)
+}
+
 /// Watch the config file and send a reload message on change.
 pub fn spawn_config_watcher(path: &Path, tx: Sender<UiMsg>) -> Result<()> {
     let path = path.to_path_buf();
@@ -162,7 +177,7 @@ pub fn spawn_config_watcher(path: &Path, tx: Sender<UiMsg>) -> Result<()> {
             let mut watcher =
                 match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                     if let Ok(ev) = res {
-                        if ev.paths.iter().any(|p| p == &path) {
+                        if event_changes_config(&ev, &path) {
                             tx.send(UiMsg::ConfigReload).ok();
                         }
                     }
@@ -259,6 +274,7 @@ active_window_border_width = 2
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RenameMode};
 
     #[test]
     fn defaults_and_parse_roundtrip() {
@@ -275,5 +291,77 @@ mod tests {
         let partial = toml::from_str::<Config>("[display]\nmode = \"all\"\n").unwrap();
         assert_eq!(partial.display.max_fps, 30.0);
         assert!(!partial.appearance.skip_windows_without_icons);
+    }
+
+    fn ev(kind: EventKind, path: &Path) -> notify::Event {
+        notify::Event {
+            kind,
+            paths: vec![path.to_path_buf()],
+            attrs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn access_events_never_trigger_a_reload() {
+        // The hot-reload loop of CPU-SPIN-ANALYSIS.md was fed by exactly these
+        // events: our own reload reads the file, inotify echoes open/read/
+        // close-nowrite, and honoring them spins the loop forever.
+        let path = PathBuf::from("/cfg/nirimap/config.toml");
+        for kind in [
+            EventKind::Access(AccessKind::Any),
+            // The exact variant notify's inotify backend emits for IN_OPEN —
+            // the event that fed the original spin loop.
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            assert!(
+                !event_changes_config(&ev(kind, &path), &path),
+                "Access event {kind:?} must not trigger a reload"
+            );
+        }
+    }
+
+    #[test]
+    fn content_changes_trigger_a_reload() {
+        let path = PathBuf::from("/cfg/nirimap/config.toml");
+        for kind in [
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Create(CreateKind::File),
+            // Atomic-replace editors land the rename on the config path.
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        ] {
+            assert!(
+                event_changes_config(&ev(kind, &path), &path),
+                "{kind:?} on the config path should trigger a reload"
+            );
+        }
+    }
+
+    #[test]
+    fn events_for_other_paths_are_ignored() {
+        let path = PathBuf::from("/cfg/nirimap/config.toml");
+        let other = Path::new("/cfg/nirimap/config.toml.tmp");
+        assert!(!event_changes_config(
+            &ev(
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                other
+            ),
+            &path
+        ));
+    }
+
+    #[test]
+    fn config_equality_detects_content_changes() {
+        // The reload path skips work when the parsed config is unchanged.
+        let a = Config::default();
+        let mut b = a.clone();
+        assert!(a == b);
+        b.appearance.window_opacity = 0.9;
+        assert!(a != b);
     }
 }

@@ -8,12 +8,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::LoopHandle;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
@@ -104,6 +104,10 @@ pub struct App {
     /// the exact damage region, so the compositor only re-composites the
     /// parts that really changed.
     last_committed: Vec<u8>,
+    /// mtime of the config file at the last *applied* reload. Reloads are
+    /// gated on it so that merely reading the file (by us or anyone) can
+    /// never trigger another reload.
+    last_config_mtime: Option<SystemTime>,
 }
 
 struct OutputInfo {
@@ -164,6 +168,9 @@ impl App {
             output_height: 1080.0,
             view_left_cache: RefCell::new(HashMap::new()),
             last_committed: Vec::new(),
+            last_config_mtime: std::fs::metadata(Config::path())
+                .and_then(|m| m.modified())
+                .ok(),
         };
         app.recreate_overlay();
         Ok(app)
@@ -223,7 +230,27 @@ impl App {
     }
 
     fn on_config_reload(&mut self) {
+        // mtime gate: a notification that did not change the file must not
+        // cost a config read. stat() generates no inotify events, so this
+        // gate alone physically breaks any read → event → reload loop, even
+        // if the watcher's Access filter were to leak (see
+        // CPU-SPIN-ANALYSIS.md).
+        let mtime = std::fs::metadata(Config::path())
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime == self.last_config_mtime {
+            debug!("config event without an mtime change; reload skipped");
+            return;
+        }
+        // Only consume the mtime once the reload actually succeeded: a
+        // failed load must not suppress a later retry of the same file state
+        // (e.g. an unreadable config fixed by a bare chmod, which changes no
+        // mtime). A failed load only emits open events, which the watcher
+        // filter drops, so retrying is loop-safe.
+        let prev_mtime = self.last_config_mtime;
+        self.last_config_mtime = mtime;
         let Ok(new) = Config::load() else {
+            self.last_config_mtime = prev_mtime;
             return;
         };
         let old = self
@@ -231,14 +258,19 @@ impl App {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = new.clone();
-
-        if new.display.anchor != old.display.anchor
+        if new == old {
+            debug!("config content unchanged; reload skipped");
+            return;
+        }
+        let geometry_changed = new.display.anchor != old.display.anchor
             || new.display.margin_x != old.display.margin_x
-            || new.display.margin_y != old.display.margin_y
-        {
+            || new.display.margin_y != old.display.margin_y;
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = new;
+
+        if geometry_changed {
             self.recreate_overlay();
         }
+        info!("config reloaded");
         self.dirty = true;
         self.pump();
     }

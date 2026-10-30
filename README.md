@@ -60,6 +60,12 @@ rest of the time.
   changes over its socket, irrelevant events are filtered in the IPC thread,
   and the UI thread only wakes when the minimap could actually change.
 - **Idle by default:** with no events, the process sleeps with zero redraws.
+- **Hot-reload that cannot spin.** Config reloads are gated three ways:
+  Access-class inotify events (open/read/close — including the reload's own
+  file reads) never trigger a reload, an unchanged mtime is answered with a
+  bare `stat` (which generates no events), and a reloaded-but-identical
+  config costs no rewrite or redraw. A reader of `config.toml` — editor,
+  `cat`, backup tool, or nirimap itself — cannot wake the UI thread.
 
 ## Build
 

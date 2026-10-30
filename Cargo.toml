@@ -5,7 +5,11 @@ edition = "2021"
 description = "A lightweight, low-resource minimap overlay for the Niri Wayland compositor"
 license = "MIT"
 repository = "https://github.com/your-name/nirimap"
-
+[dev-dependencies]
+divan = "0.1.21"
+[[bench]]
+name = "map_benchmark"
+harness = false
 [dependencies]
 anyhow = "1"
 calloop = "0.13"
