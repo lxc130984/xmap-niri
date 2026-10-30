@@ -1,11 +1,7 @@
-mod app;
-mod config;
-mod icons;
-mod ipc;
-mod layout;
-mod render;
-mod shm;
-mod signature;
+//! Executable entry point: wires the Wayland connection, the IPC thread and
+//! the config watcher to [`nirimap::app::App`] and runs the calloop event
+//! loop. All logic lives in the library crate so it can be benchmarked and
+//! unit-tested.
 
 use std::sync::{Arc, RwLock};
 
@@ -14,10 +10,10 @@ use calloop_wayland_source::WaylandSource;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::Connection;
 
-use crate::app::App;
-use crate::config::Config;
-use crate::icons::IconCache;
-use crate::ipc::{spawn_ipc_thread, Snapshot, UiMsg};
+use nirimap::app::App;
+use nirimap::config::{self, Config};
+use nirimap::icons::IconCache;
+use nirimap::ipc::{spawn_ipc_thread, Snapshot, UiMsg};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();

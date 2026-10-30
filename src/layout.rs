@@ -8,8 +8,11 @@ use niri_ipc::{Window, Workspace};
 use crate::icons::{self, SharedIcons};
 
 /// One tiled window tile in workspace coordinates (logical pixels).
+///
+/// `app_id` borrows from the niri snapshot so building a row never clones
+/// strings — rows are rebuilt on every layout pass.
 #[derive(Debug, Clone)]
-pub struct Tile {
+pub struct Tile<'a> {
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -18,13 +21,13 @@ pub struct Tile {
     /// The workspace's last-focused (active) window.
     pub is_last_focused: bool,
     /// Wayland app_id used to resolve the desktop icon.
-    pub app_id: Option<String>,
+    pub app_id: Option<&'a str>,
 }
 
 /// A workspace laid out in its own coordinate space.
 #[derive(Debug, Clone, Default)]
-pub struct Row {
-    pub tiles: Vec<Tile>,
+pub struct Row<'a> {
+    pub tiles: Vec<Tile<'a>>,
     /// Sum of tiled column widths (floating windows excluded).
     pub total_width: f64,
     /// Tallest tiled column height (floating windows excluded).
@@ -39,7 +42,7 @@ pub struct Row {
     pub view_left: Option<f64>,
 }
 
-impl Row {
+impl Row<'_> {
     pub fn has_content(&self) -> bool {
         !self.tiles.is_empty()
     }
@@ -140,49 +143,49 @@ pub fn all_rows(state: &EventStreamState) -> Vec<&Workspace> {
 /// are skipped, so the row geometry already reflects what will be drawn. In
 /// the default fallback mode pass `None` and every window stays in the row;
 /// iconless tiles are drawn as plain rectangles.
-pub fn build_row(
+pub fn build_row<'a>(
     ws: &Workspace,
-    windows: &HashMap<u64, Window>,
+    windows: &'a HashMap<u64, Window>,
     viewport_w: Option<f64>,
     prev_view_left: Option<f64>,
     icons: Option<&SharedIcons>,
-) -> Row {
-    struct Entry {
+) -> Row<'a> {
+    struct Entry<'a> {
         id: u64,
+        col: usize,
         idx: usize,
         w: f64,
         h: f64,
         focused: bool,
-        app_id: Option<String>,
+        app_id: Option<&'a str>,
         /// The tile's x position within the workspace viewport.
         view_x: Option<f64>,
     }
-    struct Float {
+    struct Float<'a> {
         id: u64,
         vx: f64,
         vy: f64,
         w: f64,
         h: f64,
         focused: bool,
-        app_id: Option<String>,
+        app_id: Option<&'a str>,
     }
 
-    let mut columns: std::collections::BTreeMap<usize, Vec<Entry>> =
-        std::collections::BTreeMap::new();
+    // One flat vec, sorted by (column, tile) — cheaper than a BTreeMap of
+    // vecs for the handful of windows a workspace has.
+    let mut columns: Vec<Entry> = Vec::new();
     let mut floats: Vec<Float> = Vec::new();
 
     // Anchor column for estimating the viewport offset: the focused column
     // when focus is tiled, otherwise the workspace's last-focused tiled
-    // column. Only columns that survive icon filtering are eligible.
-    let focused_tiled_id = windows.values().find(|w| {
-        w.workspace_id == Some(ws.id) && w.is_focused && w.layout.pos_in_scrolling_layout.is_some()
-    });
+    // column. Only columns that survive icon filtering are eligible; both
+    // candidates are found in the main scan below, not in extra passes.
     let active_tiled_id = ws
         .active_window_id
         .and_then(|id| windows.get(&id))
-        .filter(|w| w.workspace_id == Some(ws.id) && w.layout.pos_in_scrolling_layout.is_some());
-    let anchor_id = focused_tiled_id.or(active_tiled_id).map(|w| w.id);
-    let mut anchor_col: Option<usize> = None;
+        .filter(|w| w.workspace_id == Some(ws.id) && w.layout.pos_in_scrolling_layout.is_some())
+        .map(|w| w.id);
+    let mut focused_tiled_id: Option<u64> = None;
 
     for win in windows.values() {
         if win.workspace_id != Some(ws.id) {
@@ -203,16 +206,17 @@ pub fn build_row(
                     continue; // 1-based indices; ignore malformed values
                 }
                 let col_idx = col - 1;
-                if anchor_id == Some(win.id) {
-                    anchor_col = Some(col_idx);
+                if win.is_focused && focused_tiled_id.is_none() {
+                    focused_tiled_id = Some(win.id);
                 }
-                columns.entry(col_idx).or_default().push(Entry {
+                columns.push(Entry {
                     id: win.id,
+                    col: col_idx,
                     idx: tile - 1,
                     w: win.layout.tile_size.0,
                     h: win.layout.tile_size.1,
                     focused: win.is_focused,
-                    app_id: win.app_id.clone(),
+                    app_id: win.app_id.as_deref(),
                     view_x: win.layout.tile_pos_in_workspace_view.map(|p| p.0),
                 });
             }
@@ -236,11 +240,17 @@ pub fn build_row(
                     w,
                     h,
                     focused: win.is_focused,
-                    app_id: win.app_id.clone(),
+                    app_id: win.app_id.as_deref(),
                 });
             }
         }
     }
+    columns.sort_by(|a, b| a.col.cmp(&b.col).then_with(|| a.idx.cmp(&b.idx)));
+
+    // The anchor's column, resolved against the sorted entries now that the
+    // focused-window scan is done.
+    let anchor_id = focused_tiled_id.or(active_tiled_id);
+    let anchor_col = anchor_id.and_then(|id| columns.iter().find(|e| e.id == id).map(|e| e.col));
 
     let mut row = Row::default();
     let active = ws.active_window_id;
@@ -252,15 +262,24 @@ pub fn build_row(
     let mut anchor_col_w: f64 = 0.0;
     let mut x = 0.0;
 
-    for (col_idx, mut col) in columns.into_iter() {
-        col.sort_by_key(|e| e.idx);
+    let mut i = 0;
+    while i < columns.len() {
+        // One column is a contiguous run in the sorted vec; slices avoid a
+        // per-column allocation.
+        let col_idx = columns[i].col;
+        let mut j = i + 1;
+        while j < columns.len() && columns[j].col == col_idx {
+            j += 1;
+        }
+        let col = &columns[i..j];
+        i = j;
         let col_width = col.iter().map(|e| e.w).fold(0.0, f64::max);
         if Some(col_idx) == anchor_col {
             anchor_col_x = Some(x);
             anchor_col_w = col_width;
         }
         let mut y = 0.0;
-        for e in &col {
+        for e in col {
             if align_x.is_none() {
                 if let Some(vx) = e.view_x {
                     align_x = Some(x - vx);
@@ -273,7 +292,7 @@ pub fn build_row(
                 h: e.h,
                 focused: e.focused,
                 is_last_focused: active == Some(e.id) || (active.is_none() && e.focused),
-                app_id: e.app_id.clone(),
+                app_id: e.app_id,
             });
             y += e.h;
         }
@@ -383,7 +402,7 @@ mod tests {
         items.into_iter().map(|w| (w.id, w)).collect()
     }
 
-    fn float_of(row: &Row, w: f64) -> &Tile {
+    fn float_of<'a>(row: &'a Row<'_>, w: f64) -> &'a Tile<'a> {
         row.tiles.iter().find(|t| t.w == w).unwrap()
     }
 

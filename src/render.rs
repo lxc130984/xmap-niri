@@ -1,33 +1,284 @@
 //! CPU rendering of the minimap into a premultiplied BGRA8888 buffer
 //! (wl_shm ARGB8888 byte order).
+//!
+//! Every tile is a device-pixel-aligned rounded rectangle with an integer
+//! border — a far more constrained shape than what a general path rasterizer
+//! (tiny-skia) is built for. Measured on the reference scene, one such
+//! rounded-rect fill through tiny-skia's generic pipeline cost ~430 µs,
+//! dominating the whole frame. The dedicated span rasterizer below exploits
+//! the constraints instead:
+//!
+//! - Rects are snapped to whole device pixels, so straight edges have exact
+//!   coverage — no anti-aliasing needed anywhere except the corners.
+//! - Interiors are written as row spans (word-pattern stores for opaque
+//!   colors, load-check-store for blended ones).
+//! - Corner insets sample the same quadratic Bézier the old path builder
+//!   used (control point on the corner), so shapes match the previous
+//!   output; corner *arcs* lose AA, invisible at 2-4 px radii.
+//! - Premultiply and src-over blending reproduce tiny-skia's rounding, so
+//!   interior pixels stay byte-identical to the old renderer.
+//!
+//! Spans are written in BGRA byte order directly, and icon pixmaps are
+//! pre-swapped in the icon cache, so the framebuffer holds BGRA natively
+//! and the former per-frame RGBA→BGRA swap pass is gone entirely.
+//! tiny-skia remains in use only for icon decoding (PNG/SVG).
 
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::Pixmap;
 
-use crate::config::{parse_hex, AppearanceConfig};
-use crate::icons::{self, draw_icon, SharedIcons};
+use crate::config::parse_hex;
+use crate::icons::{self, SharedIcons};
 use crate::layout::Row;
 
 /// Padding around the content inside the widget, logical pixels.
 pub const PADDING: f32 = 4.0;
 
 /// One workspace row to draw in "all" mode.
-pub struct RowView {
+pub struct RowView<'a> {
     pub is_active: bool,
-    pub row: Row,
+    pub row: Row<'a>,
+}
+
+/// Device-space rectangle: x, y, w, h in physical pixels.
+type RectI = (i32, i32, i32, i32);
+
+/// A straight RGBA color, premultiplied, in BGRA byte order.
+#[derive(Clone, Copy)]
+struct PremulBgra {
+    b: u8,
+    g: u8,
+    r: u8,
+    a: u8,
+}
+
+impl PremulBgra {
+    fn word(self) -> [u8; 4] {
+        [self.b, self.g, self.r, self.a]
+    }
+}
+
+/// tiny-skia's `premultiply_u8` (rounded `c*a/255`), reproduced so blended
+/// bytes match the previous tiny-skia output exactly.
+fn premultiply_u8(c: u8, a: u8) -> u8 {
+    let prod = u32::from(c) * u32::from(a) + 128;
+    ((prod + (prod >> 8)) >> 8) as u8
+}
+
+fn color_from_hex(hex: &str, alpha: f32) -> Option<PremulBgra> {
+    let (r, g, b) = parse_hex(hex)?;
+    let to_u8 = |v: f32| (v * 255.0 + 0.5) as u8;
+    let a = to_u8(alpha.clamp(0.0, 1.0));
+    Some(PremulBgra {
+        b: premultiply_u8(to_u8(b), a),
+        g: premultiply_u8(to_u8(g), a),
+        r: premultiply_u8(to_u8(r), a),
+        a,
+    })
+}
+
+/// First covered column offset from the rect edge for the rounded corner at
+/// `dy` rows below the corner's top (radius `r`).
+///
+/// The old paths approximated each corner with a quadratic Bézier whose
+/// control point sits on the corner: along it, `y(t) = y + t²·r` and
+/// `x_left(t) = x + r·(1-t)²`. Sampling each pixel row at its centre
+/// therefore gives an inset of `r·(1-√((dy+½)/r))²`, and the first covered
+/// column is the first pixel centre at or past that edge.
+///
+/// Note: at device radii <= 2 the sampled inset rounds away entirely, so
+/// corners render square — a deliberate half-pixel concession; at scale 2
+/// (the common case) the default radius of 2 logical px is 4 device px and
+/// rounds visibly.
+fn corner_inset(r: i32, dy: i32) -> i32 {
+    if r <= 0 || dy >= r {
+        return 0;
+    }
+    let t2 = (dy as f32 + 0.5) / r as f32;
+    let inset = r as f32 * (1.0 - t2.sqrt()).powi(2);
+    (inset - 0.5).ceil() as i32
+}
+
+/// Horizontal span `[x0, x1)` of a rounded rect at absolute device row `yy`;
+/// `(0, 0)` when the row is outside or fully clipped by the corners.
+fn rounded_span(rect: RectI, r: i32, yy: i32) -> (i32, i32) {
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 || yy < y || yy >= y + h {
+        return (0, 0);
+    }
+    let ins = corner_inset(r, yy - y).max(corner_inset(r, y + h - 1 - yy));
+    let x0 = x + ins;
+    let x1 = x + w - ins;
+    if x0 >= x1 {
+        (0, 0)
+    } else {
+        (x0, x1)
+    }
+}
+
+/// Write one horizontal span of a premultiplied BGRA color, blending over
+/// the destination like tiny-skia's lowp `source_over`:
+/// `out = src + (dst · (255 - src_a) + 255) >> 8`.
+fn fill_span(pm: &mut Pixmap, yy: i32, mut x0: i32, mut x1: i32, color: PremulBgra) {
+    let fw = pm.width() as i32;
+    let fh = pm.height() as i32;
+    if yy < 0 || yy >= fh {
+        return;
+    }
+    x0 = x0.max(0);
+    x1 = x1.min(fw);
+    if x0 >= x1 {
+        return;
+    }
+    let stride = fw as usize * 4;
+    let y = yy as usize;
+    let src = color.word();
+    let src32 = u32::from_le_bytes(src);
+    let data = pm.data_mut();
+    let row = &mut data[y * stride..(y + 1) * stride];
+    if color.a == 255 {
+        // Opaque: pure pattern stores, word-sized when the span allows.
+        let pat = src32 as u64 | ((src32 as u64) << 32);
+        let (words, tail) = row[x0 as usize * 4..x1 as usize * 4].as_chunks_mut::<8>();
+        for w in words {
+            w.copy_from_slice(&pat.to_le_bytes());
+        }
+        for px in tail.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&src);
+        }
+    } else {
+        // Blended: a fully transparent destination pixel takes the source
+        // unchanged (the blend formula yields exactly that), so most pixels
+        // cost one load, one test and one store.
+        let inv = 255 - color.a as u16;
+        let over = |s: u8, d: u8| (s as u16 + ((d as u16 * inv + 255) >> 8)) as u8;
+        for px in row[x0 as usize * 4..x1 as usize * 4].as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                px.copy_from_slice(&src);
+            } else {
+                *px = [
+                    over(color.b, px[0]),
+                    over(color.g, px[1]),
+                    over(color.r, px[2]),
+                    over(color.a, px[3]),
+                ];
+            }
+        }
+    }
+}
+
+fn intersect(a: RectI, b: Option<RectI>) -> RectI {
+    let Some((bx, by, bw, bh)) = b else {
+        return a;
+    };
+    let x0 = a.0.max(bx);
+    let y0 = a.1.max(by);
+    let x1 = (a.0 + a.2).min(bx + bw);
+    let y1 = (a.1 + a.3).min(by + bh);
+    (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+/// Fill a device-pixel-aligned rounded rectangle.
+fn fill_rounded(pm: &mut Pixmap, rect: RectI, radius: i32, color: PremulBgra, clip: Option<RectI>) {
+    let (x, y, w, h) = intersect(rect, clip);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = radius.clamp(0, w / 2).min(h / 2);
+    for row in 0..h {
+        let (x0, x1) = rounded_span((x, y, w, h), r, y + row);
+        if x1 > x0 {
+            fill_span(pm, y + row, x0, x1, color);
+        }
+    }
+}
+
+/// Stroke a device-pixel-aligned rounded rectangle with an integer border.
+///
+/// tiny-skia centers strokes on the path, so the border spans between an
+/// outer rect inflated by half the width and an inner rect deflated by it;
+/// per row, the border is the outer span minus the inner span.
+fn stroke_rounded(
+    pm: &mut Pixmap,
+    rect: RectI,
+    radius: i32,
+    width: i32,
+    color: PremulBgra,
+    clip: Option<RectI>,
+) {
+    if width <= 0 {
+        return;
+    }
+    let half = width as f32 / 2.0;
+    let out = half.ceil() as i32;
+    let outer = intersect(
+        (
+            rect.0 - out,
+            rect.1 - out,
+            rect.2 + 2 * out,
+            rect.3 + 2 * out,
+        ),
+        clip,
+    );
+    let (_, oy, ow, oh) = outer;
+    if ow <= 0 || oh <= 0 {
+        return;
+    }
+    let ro = (radius + out).clamp(0, ow / 2).min(oh / 2);
+    let ix = rect.0 + out;
+    let iy = rect.1 + out;
+    let iw = rect.2 - 2 * out;
+    let ih = rect.3 - 2 * out;
+    let ri = ((radius as f32 - half).max(0.0) as i32)
+        .clamp(0, iw / 2)
+        .min(ih / 2);
+    for row in 0..oh {
+        let yy = oy + row;
+        let (ox0, ox1) = rounded_span(outer, ro, yy);
+        if ox1 <= ox0 {
+            continue;
+        }
+        let (ix0, ix1) = if iw > 0 && ih > 0 && yy >= iy && yy < iy + ih {
+            rounded_span((ix, iy, iw, ih), ri, yy)
+        } else {
+            (0, 0)
+        };
+        if ix1 > ix0 {
+            fill_span(pm, yy, ox0, ix0.min(ox1), color);
+            if ix1 < ox1 {
+                fill_span(pm, yy, ix1.max(ox0), ox1, color);
+            }
+        } else {
+            fill_span(pm, yy, ox0, ox1, color);
+        }
+    }
+}
+
+/// Logical length to whole device pixels.
+fn dev(v: f32, scale: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+/// Logical rect `(x, y, w, h)` to a device-pixel-aligned `RectI`, snapping
+/// opposite edges independently so adjacent tiles neither gap nor overlap.
+fn dev_rect(x: f32, y: f32, w: f32, h: f32, scale: f32) -> RectI {
+    let x0 = (x * scale).round() as i32;
+    let y0 = (y * scale).round() as i32;
+    let x1 = (((x + w) * scale).round() as i32).max(x0 + 1);
+    let y1 = (((y + h) * scale).round() as i32).max(y0 + 1);
+    (x0, y0, x1 - x0, y1 - y0)
 }
 
 /// Render the minimap into a reusable scratch buffer.
 ///
 /// `phys_w`/`phys_h` are buffer pixels, `scale` is the integer buffer scale.
-/// The buffer is resized in place and returned in `scratch`, so steady-state
-/// redraws never allocate a fresh pixmap.
+/// The buffer is resized in place and reused, so steady-state redraws never
+/// allocate a fresh pixmap.
 #[allow(clippy::too_many_arguments)]
 pub fn render_into(
     scratch: &mut Vec<u8>,
     phys_w: u32,
     phys_h: u32,
     scale: f32,
-    cfg: &AppearanceConfig,
+    cfg: &crate::config::AppearanceConfig,
     mode: &str,
     focused: Option<&Row>,
     rows: &[RowView],
@@ -36,38 +287,44 @@ pub fn render_into(
 ) -> Option<()> {
     let len = phys_w.checked_mul(phys_h).and_then(|n| n.checked_mul(4))? as usize;
     scratch.resize(len, 0);
-    // `Vec::resize` keeps the previous bytes; `Pixmap::from_vec` does not
-    // zero them either. Regions the painter does not touch (transparent
-    // background, moving tiles) would otherwise keep last frame's pixels and
-    // ghost into the new frame, which looks like corrupted output whenever
-    // content moves — floating windows are the most visible case.
+    // `Vec::resize` keeps the previous bytes; regions the rasterizer does
+    // not touch would otherwise keep last frame's pixels and ghost into the
+    // new frame.
     scratch.fill(0);
     let mut pixmap = Pixmap::from_vec(
         std::mem::take(scratch),
         tiny_skia::IntSize::from_wh(phys_w, phys_h)?,
     )?;
-    let s = Transform::from_scale(scale, scale);
     let log_w = phys_w as f32 / scale;
     let log_h = phys_h as f32 / scale;
 
     if cfg.background_opacity > 0.0 {
-        if let Some((r, g, b)) = parse_hex(&cfg.background) {
-            let mut paint = Paint::default();
-            set_paint_color(&mut paint, r, g, b, cfg.background_opacity as f32);
-            let path = rounded_rect(
-                Rect::from_xywh(0.0, 0.0, log_w, log_h)?,
-                cfg.border_radius as f32,
+        if let Some(color) = color_from_hex(&cfg.background, cfg.background_opacity as f32) {
+            fill_rounded(
+                &mut pixmap,
+                (0, 0, phys_w as i32, phys_h as i32),
+                dev(cfg.border_radius as f32, scale),
+                color,
+                None,
             );
-            pixmap.fill_path(&path, &paint, FillRule::Winding, s, None);
         }
     }
 
     if mode == "all" {
-        draw_all(&mut pixmap, s, cfg, rows, log_w, log_h, icons, show_icons);
+        draw_all(
+            &mut pixmap,
+            scale,
+            cfg,
+            rows,
+            log_w,
+            log_h,
+            icons,
+            show_icons,
+        );
     } else {
         draw_current(
             &mut pixmap,
-            s,
+            scale,
             cfg,
             focused,
             log_w,
@@ -77,68 +334,15 @@ pub fn render_into(
         );
     }
 
-    // tiny-skia is RGBA; wl_shm ARGB8888 wants BGRA.
-    let mut data = pixmap.take();
-    for px in data.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    *scratch = data;
+    *scratch = pixmap.take();
     Some(())
-}
-
-/// Bounding box of the pixels that differ between two equal-sized BGRA
-/// frames.
-///
-/// `None` means the frames are pixel-identical and nothing needs to be
-/// redrawn or damaged. A missing or differently-sized `prev` yields the full
-/// rectangle, so a fresh surface or a resize always re-uploads everything.
-pub fn diff_bbox(prev: &[u8], next: &[u8], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
-    if prev.len() != next.len() || prev.is_empty() {
-        return Some((0, 0, w, h));
-    }
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
-    let mut changed = false;
-    let stride = w as usize * 4;
-    for (y, (prow, nrow)) in prev
-        .chunks_exact(stride)
-        .zip(next.chunks_exact(stride))
-        .enumerate()
-    {
-        if prow == nrow {
-            continue; // identical row: memcmp beats per-pixel walking
-        }
-        for (x, (a, b)) in prow
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(nrow.as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            if a != b {
-                changed = true;
-                let (px, py) = (x as u32, y as u32);
-                min_x = min_x.min(px);
-                max_x = max_x.max(px);
-                min_y = min_y.min(py);
-                max_y = max_y.max(py);
-            }
-        }
-    }
-    if changed {
-        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
-    } else {
-        None
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_current(
     pix: &mut Pixmap,
-    s: Transform,
-    cfg: &AppearanceConfig,
+    scale: f32,
+    cfg: &crate::config::AppearanceConfig,
     focused: Option<&Row>,
     log_w: f32,
     log_h: f32,
@@ -162,7 +366,7 @@ fn draw_current(
     for t in &row.tiles {
         draw_tile(
             pix,
-            s,
+            scale,
             cfg,
             x0 + t.x as f32 * k,
             y0 + t.y as f32 * k,
@@ -172,7 +376,7 @@ fn draw_current(
             t.is_last_focused,
             None,
             icons,
-            t.app_id.as_deref(),
+            t.app_id,
             show_icons,
         );
     }
@@ -181,8 +385,8 @@ fn draw_current(
 #[allow(clippy::too_many_arguments)]
 fn draw_all(
     pix: &mut Pixmap,
-    s: Transform,
-    cfg: &AppearanceConfig,
+    scale: f32,
+    cfg: &crate::config::AppearanceConfig,
     rows: &[RowView],
     log_w: f32,
     log_h: f32,
@@ -232,37 +436,33 @@ fn draw_all(
         // to each other.
         let row_w = content_w.min(inner_w).max(1.0);
         if r.is_active && cfg.active_workspace_border_width > 0.0 {
-            let mut paint = Paint::default();
-            match parse_hex(&cfg.active_workspace_border_color) {
-                Some((cr, cg, cb)) => set_paint_color(&mut paint, cr, cg, cb, 1.0),
-                None => set_paint_color(&mut paint, 0.54, 0.71, 0.98, 1.0),
-            }
+            let color =
+                color_from_hex(&cfg.active_workspace_border_color, 1.0).unwrap_or(PremulBgra {
+                    b: 250,
+                    g: 180,
+                    r: 137,
+                    a: 255,
+                });
             // The highlight hugs this row's content so it can never drift
             // away from the tiles it marks.
-            let (hx, hy, hw, hh) = snap_dev(PADDING, y, row_w, row_h, scale_of(s));
-            let rect = rect_min(hx, hy, hw, hh);
-            let path = rounded_rect(rect, cfg.border_radius as f32);
-            pix.stroke_path(
-                &path,
-                &paint,
-                &Stroke {
-                    width: cfg.active_workspace_border_width as f32,
-                    ..Stroke::default()
-                },
-                s,
+            stroke_rounded(
+                pix,
+                dev_rect(PADDING, y, row_w, row_h, scale),
+                dev(cfg.border_radius as f32, scale),
+                dev(cfg.active_workspace_border_width as f32, scale).max(1),
+                color,
                 None,
             );
         }
 
         if r.row.has_content() {
-            let (cx, cy, cw, ch) = snap_dev(PADDING, y, inner_w, row_h, scale_of(s));
-            let clip = rect_min(cx, cy, cw, ch);
+            let clip = dev_rect(PADDING, y, inner_w, row_h, scale);
             for t in &r.row.tiles {
                 let x = PADDING + t.x as f32 * rk;
                 let ty = y + t.y as f32 * rk;
                 draw_tile(
                     pix,
-                    s,
+                    scale,
                     cfg,
                     x,
                     ty,
@@ -272,7 +472,7 @@ fn draw_all(
                     t.is_last_focused,
                     Some(clip),
                     icons,
-                    t.app_id.as_deref(),
+                    t.app_id,
                     show_icons,
                 );
             }
@@ -284,60 +484,42 @@ fn draw_all(
 #[allow(clippy::too_many_arguments)]
 fn draw_tile(
     pix: &mut Pixmap,
-    s: Transform,
-    cfg: &AppearanceConfig,
+    scale: f32,
+    cfg: &crate::config::AppearanceConfig,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     focused: bool,
     is_last_focused: bool,
-    clip: Option<Rect>,
+    clip: Option<RectI>,
     icons: &SharedIcons,
     app_id: Option<&str>,
     show_icons: bool,
 ) {
     let gap = (cfg.gap as f32) * 0.5;
-    let (mut x, mut y, mut w, mut h) = (
+    let rect = dev_rect(
         x + gap,
         y + gap,
         (w - gap * 2.0).max(1.0),
         (h - gap * 2.0).max(1.0),
+        scale,
     );
-    {
-        let (sx, sy, sw, sh) = snap_dev(x, y, w, h, scale_of(s));
-        (x, y, w, h) = (sx, sy, sw, sh);
-    }
-    if let Some(c) = clip {
-        // Cheap rect clipping instead of a full mask: the "clip" is always a
-        // plain rectangle here, so intersect before rasterizing.
-        let nx = x.max(c.left());
-        let ny = y.max(c.top());
-        let nw = (x + w).min(c.right()) - nx;
-        let nh = (y + h).min(c.bottom()) - ny;
-        if nw <= 0.0 || nh <= 0.0 {
-            return;
-        }
-        x = nx;
-        y = ny;
-        w = nw;
-        h = nh;
-    }
-    let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+    let rect = intersect(rect, clip);
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 {
         return;
-    };
-    let path = rounded_rect(rect, cfg.border_radius as f32);
+    }
+    let radius = dev(cfg.border_radius as f32, scale);
 
     let (fill, alpha) = if focused {
-        (cfg.focused_color.clone(), cfg.focused_opacity as f32)
+        (&cfg.focused_color, cfg.focused_opacity as f32)
     } else {
-        (cfg.window_color.clone(), cfg.window_opacity as f32)
+        (&cfg.window_color, cfg.window_opacity as f32)
     };
     if alpha > 0.0 {
-        if let Some((r, g, b)) = parse_hex(&fill) {
-            let mut paint = Paint::default();
-            set_paint_color(&mut paint, r, g, b, alpha);
-            pix.fill_path(&path, &paint, FillRule::Winding, s, None);
+        if let Some(color) = color_from_hex(fill, alpha) {
+            fill_rounded(pix, rect, radius, color, None);
         }
     }
 
@@ -352,17 +534,13 @@ fn draw_tile(
         (&cfg.border_color, cfg.border_width)
     };
     if border_width > 0.0 {
-        if let Some((r, g, b)) = parse_hex(border_color) {
-            let mut paint = Paint::default();
-            set_paint_color(&mut paint, r, g, b, 1.0);
-            pix.stroke_path(
-                &path,
-                &paint,
-                &Stroke {
-                    width: border_width as f32,
-                    ..Stroke::default()
-                },
-                s,
+        if let Some(color) = color_from_hex(border_color, 1.0) {
+            stroke_rounded(
+                pix,
+                rect,
+                radius,
+                dev(border_width as f32, scale).max(1),
+                color,
                 None,
             );
         }
@@ -372,73 +550,127 @@ fn draw_tile(
         if let Some(app_id) = app_id {
             icons::with_icon(icons, app_id, |icon| {
                 if let Some(icon) = icon {
-                    draw_icon(pix, icon, scale_of(s), x, y, w, h);
+                    // `x, y, w, h` are the clipped rect in *device* pixels;
+                    // draw_icon works in logical units (it re-scales by
+                    // `scale`), so convert back — passing device pixels here
+                    // double-scales the icon and it drifts off its tile by
+                    // its own coordinate, worst towards the bottom-right.
+                    icons::draw_icon(
+                        pix,
+                        icon,
+                        scale,
+                        x as f32 / scale,
+                        y as f32 / scale,
+                        w as f32 / scale,
+                        h as f32 / scale,
+                    );
                 }
             });
         }
     }
 }
 
-/// Uniform scale factor of the widget's buffer transform.
-fn scale_of(s: Transform) -> f32 {
-    // The transform is always `from_scale(n, n)`; fall back to 1.0 defensively.
-    let (_, sy) = s.get_scale();
-    if sy > 0.0 {
-        sy
-    } else {
-        1.0
-    }
-}
-
-/// Snap a rectangle's edges to whole device pixels.
+/// Bounding box of the pixels that differ between two equal-sized BGRA
+/// frames.
 ///
-/// Windows move through the minimap at ~1/10th of their real speed, so most
-/// animation frames shift tiles by well under a device pixel. Unsnapped, that
-/// motion re-rasterizes anti-aliased edges differently every frame and forces
-/// a commit (and a compositor re-composite) for an invisible change; snapped,
-/// such frames come out pixel-identical and the frame diff drops them.
-pub(crate) fn snap_dev(x: f32, y: f32, w: f32, h: f32, scale: f32) -> (f32, f32, f32, f32) {
-    let s = scale.max(1.0);
-    let x0 = (x * s).round() / s;
-    let y0 = (y * s).round() / s;
-    let x1 = ((x + w) * s).round().max(x0 * s + 1.0) / s;
-    let y1 = ((y + h) * s).round().max(y0 * s + 1.0) / s;
-    (x0, y0, x1 - x0, y1 - y0)
-}
-
-fn set_paint_color(paint: &mut Paint, r: f32, g: f32, b: f32, a: f32) {
-    let color = Color::from_rgba(r, g, b, a.clamp(0.0, 1.0)).unwrap_or(Color::BLACK);
-    paint.set_color(color);
-}
-
-/// A rect with a minimum 1px size; tiny-skia rejects degenerate/empty rects
-/// in some paths, and our callers only need it for clamping/stroking.
-fn rect_min(x: f32, y: f32, w: f32, h: f32) -> Rect {
-    Rect::from_xywh(x, y, w.max(1.0), h.max(1.0)).unwrap()
-}
-
-fn rounded_rect(rect: Rect, radius: f32) -> Path {
-    let r = radius
-        .min(rect.width() / 2.0)
-        .min(rect.height() / 2.0)
-        .max(0.0);
-    let (x, y, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
-    let mut pb = PathBuilder::new();
-    if r <= 0.001 {
-        pb.push_rect(rect);
-    } else {
-        pb.move_to(x + r, y);
-        pb.line_to(x + w - r, y);
-        pb.quad_to(x + w, y, x + w, y + r);
-        pb.line_to(x + w, y + h - r);
-        pb.quad_to(x + w, y + h, x + w - r, y + h);
-        pb.line_to(x + r, y + h);
-        pb.quad_to(x, y + h, x, y + h - r);
-        pb.line_to(x, y + r);
-        pb.quad_to(x, y, x + r, y);
+/// `None` means the frames are pixel-identical and nothing needs to be
+/// redrawn or damaged. A missing or differently-sized `prev` yields the full
+/// rectangle, so a fresh surface or a resize always re-uploads everything.
+///
+/// Identical rows are skipped by a whole-row memcmp (SIMD-fast). Differing
+/// rows are located byte-exactly at both ends: 64-byte memcmp blocks skip
+/// the equal head and tail, and a scalar walk pins the boundary bytes inside
+/// the first differing block. Block scanning is safe for *scattered* diffs
+/// (two tiles changing at once — e.g. a focus switch), unlike any
+/// early-exit/galloping scheme, which can only find a local boundary and
+/// would under-report the damage box.
+pub fn diff_bbox(prev: &[u8], next: &[u8], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    if prev.len() != next.len() || prev.is_empty() {
+        return Some((0, 0, w, h));
     }
-    pb.close();
-    pb.finish().unwrap_or_else(|| PathBuilder::from_rect(rect))
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut changed = false;
+    let stride = w as usize * 4;
+    for (y, (prow, nrow)) in prev
+        .chunks_exact(stride)
+        .zip(next.chunks_exact(stride))
+        .enumerate()
+    {
+        if prow == nrow {
+            continue; // identical row: SIMD memcmp beats any walk
+        }
+        // Byte index of the first / last differing byte in the row; the
+        // pixel index is byte / 4.
+        let first = match first_diff_block(prow, nrow) {
+            Some((block, base)) => {
+                base + block
+                    .iter()
+                    .zip(nrow[base..].iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0)
+            }
+            None => continue,
+        };
+        let last = match last_diff_block(prow, nrow) {
+            Some((block, base)) => {
+                base + block
+                    .iter()
+                    .zip(nrow[base..].iter())
+                    .rposition(|(a, b)| a != b)
+                    .unwrap_or(0)
+            }
+            None => continue,
+        };
+        let row_lo = (first / 4) as u32;
+        let row_hi = (last / 4) as u32;
+        changed = true;
+        min_y = min_y.min(y as u32);
+        max_y = max_y.max(y as u32);
+        min_x = min_x.min(row_lo);
+        max_x = max_x.max(row_hi);
+    }
+    if changed {
+        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    } else {
+        None
+    }
+}
+
+/// First 64-byte block that differs, with its byte offset — the caller walks
+/// it scalar-wise for the exact boundary byte.
+fn first_diff_block<'a>(a: &'a [u8], b: &[u8]) -> Option<(&'a [u8], usize)> {
+    let (blocks, _) = a.as_chunks::<64>();
+    for (i, block) in blocks.iter().enumerate() {
+        if *block != b[i * 64..i * 64 + 64] {
+            return Some((block, i * 64));
+        }
+    }
+    // Tail (rows are 4-byte aligned, so 0/4/..60 bytes remain).
+    let tail = a.len() - a.len() % 64;
+    if a[tail..] != b[tail..] {
+        Some((&a[tail..], tail))
+    } else {
+        None
+    }
+}
+
+/// Last 64-byte block that differs, with its byte offset.
+fn last_diff_block<'a>(a: &'a [u8], b: &[u8]) -> Option<(&'a [u8], usize)> {
+    let (blocks, _) = a.as_chunks::<64>();
+    for (i, block) in blocks.iter().enumerate().rev() {
+        if *block != b[i * 64..i * 64 + 64] {
+            return Some((block, i * 64));
+        }
+    }
+    let tail = a.len() - a.len() % 64;
+    if a[tail..] != b[tail..] {
+        Some((&a[tail..], tail))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -635,6 +867,91 @@ mod tests {
             !is_border(data, 128, 56, 4),
             "border must not span the full widget"
         );
+    }
+
+    #[test]
+    fn icons_stay_centered_at_buffer_scale_2() {
+        // Regression: draw_tile used to pass its device-pixel tile rect into
+        // draw_icon's logical-unit API, double-scaling the icon so it drifted
+        // off its tile by its own coordinate — invisible at scale 1, worst
+        // towards the bottom-right at scale 2. The icon's pixels must sit
+        // centred inside the tile's device rect.
+        let mut icon = tiny_skia::Pixmap::new(48, 48).unwrap();
+        icon.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let icons = Arc::new(Mutex::new(IconCache::default()));
+        icons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("test-icon", icon);
+
+        let mut snap = Snapshot::default();
+        snap.state
+            .workspaces
+            .workspaces
+            .insert(1, ws(1, true, true));
+        let mut win = test_window(10, 1, 1, 1, 800.0, 400.0, 0.0);
+        win.app_id = Some("test-icon".into());
+        snap.state.windows.windows.insert(10, win);
+
+        let ws = snap.state.workspaces.workspaces.get(&1).unwrap();
+        let row = layout::build_row(ws, &snap.state.windows.windows, None, None, Some(&icons));
+        let cfg = Config::default();
+        let mut scratch = Vec::new();
+        let (pw, ph) = (400u32, 200u32); // 200x100 logical @ scale 2
+        render_into(
+            &mut scratch,
+            pw,
+            ph,
+            2.0,
+            &cfg.appearance,
+            "current",
+            Some(&row),
+            &[],
+            &icons,
+            true,
+        )
+        .expect("render should succeed");
+
+        // Expected geometry, device px: k = 92/400 = 0.23; content 184x92
+        // logical, horizontally centred -> tile starts at logical (9, 5)
+        // after the 1px gap inset -> 364x180 device; icon fit =
+        // 0.7*min(182, 90) = 63 -> capped at source size 48 logical (96
+        // device), centred in the tile.
+        let tile = (18i32, 10i32, 364i32, 180i32); // x, y, w, h
+        let icon_w = 96i32;
+        let want_x0 = tile.0 + (tile.2 - icon_w) / 2;
+        let want_y0 = tile.1 + (tile.3 - icon_w) / 2;
+
+        let mut lo = (i32::MAX, i32::MAX);
+        let mut hi = (i32::MIN, i32::MIN);
+        for y in 0..ph as i32 {
+            for x in 0..pw as i32 {
+                let px = &scratch[(y * pw as i32 + x) as usize * 4..][..4];
+                let red = px[0] < 40 && px[2] > 200; // BGRA
+                if red {
+                    lo = (lo.0.min(x), lo.1.min(y));
+                    hi = (hi.0.max(x), hi.1.max(y));
+                }
+            }
+        }
+        assert!(lo.0 < i32::MAX, "icon should be visible");
+        assert!(
+            (lo.0 - want_x0).abs() <= 2 && (lo.1 - want_y0).abs() <= 2,
+            "icon left/top edge must be centred: got ({}, {}), want ({}, {})",
+            lo.0,
+            lo.1,
+            want_x0,
+            want_y0
+        );
+        assert!(
+            (hi.0 - want_x0 - icon_w + 1).abs() <= 2 && (hi.1 - want_y0 - icon_w + 1).abs() <= 2,
+            "icon right/bottom edge must be centred: got ({}, {})",
+            hi.0,
+            hi.1
+        );
+        // Strictly inside the tile, away from its border ring.
+        assert!(lo.0 > tile.0 + 3 && hi.0 < tile.0 + tile.2 - 3);
+        assert!(lo.1 > tile.1 + 3 && hi.1 < tile.1 + tile.3 - 3);
     }
 
     #[test]
@@ -1134,6 +1451,30 @@ mod tests {
             None,
             "sub-pixel tile motion must not change any pixel"
         );
+    }
+
+    #[test]
+    fn diff_bbox_tail_only_change_on_odd_width() {
+        // Regression: a row that differs only in the final pixel of an
+        // odd-width frame must be reported, not panic.
+        let a = vec![0u8; 5 * 4 * 4];
+        let mut b = a.clone();
+        b[3 * 20 + 4 * 4] = 255; // pixel (4, 3): last pixel of row 3
+        assert_eq!(diff_bbox(&a, &b, 5, 4), Some((4, 3, 1, 1)));
+    }
+
+    #[test]
+    fn diff_bbox_scattered_row_diffs() {
+        // Regression: two separated change clusters in one row (a focus
+        // switch between two tiles) must both fall inside the bbox. A
+        // galloping/early-exit search finds only the first cluster's local
+        // boundary and would under-report the damage.
+        let a = vec![0u8; 16 * 4 * 2];
+        let mut b = a.clone();
+        // pixels 1 and 14 of row 1
+        b[64 + 4 + 2] = 9;
+        b[64 + 14 * 4 + 1] = 7;
+        assert_eq!(diff_bbox(&a, &b, 16, 2), Some((1, 1, 14, 1)));
     }
 
     #[test]

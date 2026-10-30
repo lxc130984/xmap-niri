@@ -436,12 +436,12 @@ impl App {
     /// per-workspace viewport-offset cache. Windows without a resolvable icon
     /// are dropped only in icons-only mode (`skip_windows_without_icons`);
     /// otherwise they stay in the geometry and are drawn as plain rects.
-    fn row_for_workspace(
+    fn row_for_workspace<'s>(
         &self,
-        shared: &Snapshot,
+        shared: &'s Snapshot,
         ws: &niri_ipc::Workspace,
         skip_unresolved: bool,
-    ) -> layout::Row {
+    ) -> layout::Row<'s> {
         let prev = self.view_left_cache.borrow().get(&ws.id).copied();
         let row = layout::build_row(
             ws,
@@ -654,10 +654,12 @@ impl App {
         let skip_unresolved = self.skip_unresolved(&cfg);
         drop(cfg);
 
-        let rows: Vec<render::RowView>;
-        let focused: Option<layout::Row>;
+        // Rows borrow the snapshot's windows, so the render happens while
+        // the read guard is held (it is cheap enough not to matter).
         {
             let shared = self.shared.read().unwrap_or_else(|e| e.into_inner());
+            let rows: Vec<render::RowView>;
+            let focused: Option<layout::Row>;
             if mode == "all" {
                 let ws_list = layout::all_rows(&shared.state);
                 rows = ws_list
@@ -673,26 +675,26 @@ impl App {
                 focused = layout::focused_workspace(&shared.state)
                     .map(|ws| self.row_for_workspace(&shared, ws, skip_unresolved));
             }
-        }
 
-        if render::render_into(
-            &mut self.render_scratch,
-            phys_w,
-            phys_h,
-            scale as f32,
-            &appearance,
-            &mode,
-            focused.as_ref(),
-            &rows,
-            &self.icons,
-            appearance.show_icons,
-        )
-        .is_none()
-        {
-            warn!("failed to allocate render pixmap");
-            self.last_sig = 0;
-            return;
-        };
+            if render::render_into(
+                &mut self.render_scratch,
+                phys_w,
+                phys_h,
+                scale as f32,
+                &appearance,
+                &mode,
+                focused.as_ref(),
+                &rows,
+                &self.icons,
+                appearance.show_icons,
+            )
+            .is_none()
+            {
+                warn!("failed to allocate render pixmap");
+                self.last_sig = 0;
+                return;
+            }
+        }
         self.needed_phys = (phys_w, phys_h);
 
         // Only the pixels that actually changed need to be uploaded and

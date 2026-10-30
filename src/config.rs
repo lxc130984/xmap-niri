@@ -199,18 +199,47 @@ pub fn spawn_config_watcher(path: &Path, tx: Sender<UiMsg>) -> Result<()> {
     Ok(())
 }
 
-/// Parse "#rrggbb" into (r, g, b) floats in 0.0 - 1.0.
-pub fn parse_hex(s: &str) -> Option<(f32, f32, f32)> {
+/// Hex-digit lookup table: value 0-15, or 16 for non-hex bytes.
+const HEX_DIGIT: [u8; 256] = {
+    let mut t = [16u8; 256];
+    let mut d = 0;
+    while d < 10 {
+        t[b'0' as usize + d] = d as u8;
+        d += 1;
+    }
+    let mut c = 0;
+    while c < 6 {
+        t[b'a' as usize + c] = 10 + c as u8;
+        t[b'A' as usize + c] = 10 + c as u8;
+        c += 1;
+    }
+    t
+};
+
+/// Parse "#rrggbb" into (r, g, b) u8 triple. A direct table-driven scan —
+/// this runs once per tile per frame, and `from_str_radix`'s generic
+/// machinery costs several times more than the six lookups.
+pub fn parse_hex_u8(s: &str) -> Option<(u8, u8, u8)> {
     let s = s.trim_start_matches('#');
-    if s.len() != 6 {
+    let b = s.as_bytes();
+    if b.len() != 6 {
         return None;
     }
-    let v = u32::from_str_radix(s, 16).ok()?;
-    Some((
-        ((v >> 16) & 0xff) as f32 / 255.0,
-        ((v >> 8) & 0xff) as f32 / 255.0,
-        (v & 0xff) as f32 / 255.0,
-    ))
+    let mut v = [0u8; 3];
+    for (i, &c) in b.iter().enumerate() {
+        let d = HEX_DIGIT[c as usize];
+        if d == 16 {
+            return None;
+        }
+        v[i / 2] = (v[i / 2] << 4) | d;
+    }
+    Some((v[0], v[1], v[2]))
+}
+
+/// Parse "#rrggbb" into (r, g, b) floats in 0.0 - 1.0.
+pub fn parse_hex(s: &str) -> Option<(f32, f32, f32)> {
+    let (r, g, b) = parse_hex_u8(s)?;
+    Some((r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0))
 }
 
 fn default_true() -> bool {

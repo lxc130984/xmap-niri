@@ -5,6 +5,7 @@
 //! pre-warms icons for windows as they appear, keeping file I/O and decoding
 //! off the render thread in the common case.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,13 +35,28 @@ impl Default for IconCache {
 }
 
 impl IconCache {
-    /// Insert a decoded icon directly (used by tests and pre-population).
-    #[cfg(test)]
-    pub fn insert(&self, app_id: impl Into<String>, icon: Pixmap) {
+    /// Insert a decoded icon directly (used by tests and benchmarks to
+    /// pre-populate the cache without touching the disk). The pixmap is
+    /// converted to the cache's BGRA byte order, like every decoded icon.
+    pub fn insert(&self, app_id: impl Into<String>, mut icon: Pixmap) {
+        swap_rb(&mut icon);
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(app_id.into(), Some(icon));
+    }
+}
+
+/// Swap the R and B channels of a pixmap in place.
+///
+/// The framebuffer is BGRA (wl_shm ARGB8888 byte order), and the renderer's
+/// spans and icon blits write bytes straight through. Cached icons are
+/// therefore stored pre-swapped — once, at every entry point into the cache
+/// (PNG/SVG decode and direct insertion) — instead of paying a per-frame
+/// channel swap for the whole surface.
+fn swap_rb(pm: &mut Pixmap) {
+    for px in pm.data_mut().as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
 }
 
@@ -394,14 +410,16 @@ fn try_icon_in(dir: &Path, icon: &str) -> Option<PathBuf> {
 }
 
 fn decode_icon(path: &Path) -> Option<Pixmap> {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let mut pixmap = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "png" => {
             let data = fs::read(path).ok()?;
             Pixmap::decode_png(&data).ok().and_then(cap_size)
         }
         "svg" => decode_svg(path),
         _ => None,
-    }
+    }?;
+    swap_rb(&mut pixmap);
+    Some(pixmap)
 }
 
 /// Cap decoded icons at 128px per side. The widget never draws them larger,
@@ -459,23 +477,140 @@ pub fn draw_icon(pix: &mut Pixmap, icon: &Pixmap, scale: f32, x: f32, y: f32, w:
     if dw < 1.0 || dh < 1.0 {
         return;
     }
-    // Snap the origin to whole device pixels: tiles move sub-pixel during
-    // animations and unsnapped origins would re-rasterize (and force a
-    // commit) every frame. Size stays at k so the aspect ratio never wobbles;
-    // dw/dh are stable frame-to-frame because the tile rect is snapped.
+    // Snap the destination rect to whole device pixels: tiles move sub-pixel
+    // during animations and unsnapped origins would re-blit (and force a
+    // commit) every frame. Snapping opposite edges keeps the size stable.
     let s = scale.max(1.0);
-    let dx = ((x + (w - dw) / 2.0) * s).round() / s;
-    let dy = ((y + (h - dh) / 2.0) * s).round() / s;
-    let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
-        ..Default::default()
-    };
-    // map texture -> device: scale by k (then physical scale), then translate
-    // to the tile centre in device pixels. The translation must be applied in
-    // device space (post_translate), otherwise it is scaled along with the
-    // image and the icon drifts away from the tile centre.
-    let t = Transform::from_scale(k * scale, k * scale).post_translate(dx * scale, dy * scale);
-    pix.draw_pixmap(0, 0, icon.as_ref(), &paint, t, None);
+    let x0 = (((x + (w - dw) / 2.0) * s).round()) as i32;
+    let y0 = (((y + (h - dh) / 2.0) * s).round()) as i32;
+    let x1 = ((((x + (w + dw) / 2.0) * s).round()) as i32).max(x0 + 1);
+    let y1 = ((((y + (h + dh) / 2.0) * s).round()) as i32).max(y0 + 1);
+
+    // Resampling is memoized per (icon buffer, size): a minimap redraws the
+    // same icons at the same sizes every frame, so after one resample each
+    // blit is a 1:1 copy. Icon pixmaps are immortal once cached (the
+    // IconCache never evicts), which makes the buffer pointer a safe key;
+    // the length is carried to harden against pointer reuse.
+    let key = (
+        icon.data().as_ptr() as usize,
+        icon.data().len(),
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    );
+    SCALED_VARIANTS.with_borrow_mut(|variants| {
+        // Bound growth: resize animations mint a variant per device size;
+        // past a generous cap, start over rather than hoarding.
+        if variants.len() > 512 && !variants.contains_key(&key) {
+            variants.clear();
+        }
+        let scaled = variants
+            .entry(key)
+            .or_insert_with(|| resample(icon, x1 - x0, y1 - y0));
+        blit_1to1(pix, scaled, x0, y0);
+    });
+}
+
+thread_local! {
+    /// Memoized resampled icon variants: (source buffer, len, w, h) -> pixmap.
+    /// Roughly one entry per live window; capped wholesale when resize
+    /// animations mint too many transient sizes.
+    static SCALED_VARIANTS: RefCell<HashMap<(usize, usize, u32, u32), Pixmap>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Resample a premultiplied BGRA icon to `dw`x`dh` device pixels with a
+/// fixed-point bilinear sampler (16.16 coordinates, 8-bit weights): no
+/// per-pixel float work at all. Paid once per (icon, size); repeated blits
+/// use the memoized variant via a plain 1:1 copy.
+fn resample(icon: &Pixmap, dw: i32, dh: i32) -> Pixmap {
+    let iw = icon.width() as i32;
+    let ih = icon.height() as i32;
+    let mut out = Pixmap::new(dw.max(1) as u32, dh.max(1) as u32)
+        .unwrap_or_else(|| Pixmap::new(1, 1).unwrap());
+    if dw <= 0 || dh <= 0 || iw <= 0 || ih <= 0 {
+        return out;
+    }
+    let istride = iw as usize * 4;
+    let src = icon.data();
+    let dstride = dw as usize * 4;
+    let ddata = out.data_mut();
+    // 16.16 stepping: destination pixel centre maps to source texel space.
+    let xstep = (((iw as u64) << 16) / dw as u64) as u32;
+    let ystep = (((ih as u64) << 16) / dh as u64) as u32;
+    let mut vq: u32 = ystep >> 1;
+    for py in 0..dh {
+        let yb = (vq >> 16) as usize;
+        let fy = (vq >> 8) & 0xFF;
+        let yb2 = (yb + 1).min(ih as usize - 1);
+        let r0 = yb * istride;
+        let r1 = yb2 * istride;
+        let wy0 = 256 - fy;
+        let wy1 = fy;
+        let mut uq: u32 = xstep >> 1;
+        let orow = py as usize * dstride;
+        for px in 0..dw {
+            let xb = (uq >> 16) as usize;
+            let fx = (uq >> 8) & 0xFF;
+            let xb2 = (xb + 1).min(iw as usize - 1);
+            let c0 = xb * 4;
+            let c1 = xb2 * 4;
+            let wx0 = 256 - fx;
+            let wx1 = fx;
+            let w00 = wx0 * wy0;
+            let w01 = wx1 * wy0;
+            let w10 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+            let o = orow + px as usize * 4;
+            for j in 0..4 {
+                let acc = src[r0 + c0 + j] as u32 * w00
+                    + src[r0 + c1 + j] as u32 * w01
+                    + src[r1 + c0 + j] as u32 * w10
+                    + src[r1 + c1 + j] as u32 * w11;
+                ddata[o + j] = ((acc + 32768) >> 16) as u8;
+            }
+            uq = uq.wrapping_add(xstep);
+        }
+        vq = vq.wrapping_add(ystep);
+    }
+    out
+}
+
+/// Blit a same-size premultiplied BGRA pixmap at device position (x0, y0),
+/// src-over blending like the span rasterizer.
+fn blit_1to1(dst: &mut Pixmap, src_pm: &Pixmap, x0: i32, y0: i32) {
+    let fw = dst.width() as i32;
+    let fh = dst.height() as i32;
+    let src = src_pm.data();
+    let w = src_pm.width() as i32;
+    let h = src_pm.height() as i32;
+    let dstride = fw as usize * 4;
+    let ddata = dst.data_mut();
+    for row in 0..h {
+        let py = y0 + row;
+        if py < 0 || py >= fh {
+            continue;
+        }
+        let srow = row as usize * w as usize * 4;
+        let drow = py as usize * dstride;
+        for col in 0..w {
+            let px = x0 + col;
+            if px < 0 || px >= fw {
+                continue;
+            }
+            let s = srow + col as usize * 4;
+            let o = drow + px as usize * 4;
+            let sa = src[s + 3];
+            if sa == 255 || ddata[o + 3] == 0 {
+                ddata[o..o + 4].copy_from_slice(&src[s..s + 4]);
+            } else {
+                let inv = 255 - sa as u16;
+                for j in 0..4 {
+                    ddata[o + j] =
+                        (src[s + j] as u16 + ((ddata[o + j] as u16 * inv + 255) >> 8)) as u8;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

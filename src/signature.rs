@@ -24,7 +24,7 @@ pub fn content_signature(
     state: &EventStreamState,
     outputs: &HashMap<String, niri_ipc::Output>,
 ) -> u64 {
-    let mut h = Fnv1a::new();
+    let mut h = WordHash::new();
     let mode = cfg.display.mode.clone();
 
     h.hash(&mode);
@@ -103,28 +103,40 @@ pub fn content_signature(
     h.finish()
 }
 
-/// 64-bit FNV-1a accumulator.
-struct Fnv1a(u64);
+/// 64-bit word-oriented hash accumulator.
+///
+/// FNV-1a, used before, spends one serial multiply per *byte* (~17 bytes/ns
+/// ceiling). This hasher folds one `u64` per step (rotate, xor, multiply) —
+/// eight times less serial work for the same avalanche, which matters
+/// because the signature is recomputed for every niri event. Strings are
+/// folded as little-endian words with the length mixed in so that no two
+/// different field sequences collide by concatenation.
+struct WordHash(u64);
 
-impl Fnv1a {
+impl WordHash {
+    const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+    const M: u64 = 0x9e37_79b9_7f4a_7c15;
+
     fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+        Self(Self::SEED)
     }
 
-    fn byte(&mut self, b: u8) {
-        self.0 ^= b as u64;
-        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-
+    #[inline]
     fn u64(&mut self, v: u64) {
-        for b in v.to_le_bytes() {
-            self.byte(b);
-        }
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::M);
     }
 
     fn hash(&mut self, s: &str) {
-        for b in s.as_bytes() {
-            self.byte(*b);
+        let bytes = s.as_bytes();
+        self.u64(bytes.len() as u64);
+        let (words, tail) = bytes.as_chunks::<8>();
+        for w in words {
+            self.u64(u64::from_le_bytes(*w));
+        }
+        if !tail.is_empty() {
+            let mut last = [0u8; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            self.u64(u64::from_le_bytes(last));
         }
     }
 
@@ -133,7 +145,7 @@ impl Fnv1a {
     }
 }
 
-fn hash_workspace(h: &mut Fnv1a, ws: &Workspace) {
+fn hash_workspace(h: &mut WordHash, ws: &Workspace) {
     h.u64(ws.id);
     h.u64(ws.idx as u64);
     h.hash(ws.name.as_deref().unwrap_or(""));
@@ -143,7 +155,7 @@ fn hash_workspace(h: &mut Fnv1a, ws: &Workspace) {
     h.u64(ws.active_window_id.unwrap_or(0));
 }
 
-fn hash_window(h: &mut Fnv1a, w: &Window) {
+fn hash_window(h: &mut WordHash, w: &Window) {
     h.u64(w.id);
     h.hash(w.app_id.as_deref().unwrap_or(""));
     h.u64(w.workspace_id.unwrap_or(0));
