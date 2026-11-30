@@ -576,37 +576,40 @@ fn resample(icon: &Pixmap, dw: i32, dh: i32) -> Pixmap {
 }
 
 /// Blit a same-size premultiplied BGRA pixmap at device position (x0, y0),
-/// src-over blending like the span rasterizer.
+/// src-over blending like the span rasterizer. Source/destination column and
+/// row ranges are clamped once, so the pixel loops run check-free.
 fn blit_1to1(dst: &mut Pixmap, src_pm: &Pixmap, x0: i32, y0: i32) {
     let fw = dst.width() as i32;
     let fh = dst.height() as i32;
-    let src = src_pm.data();
     let w = src_pm.width() as i32;
     let h = src_pm.height() as i32;
+    let cx0 = (-x0).max(0).min(w);
+    let cx1 = (fw - x0).clamp(0, w);
+    let ry0 = (-y0).max(0).min(h);
+    let ry1 = (fh - y0).clamp(0, h);
+    if cx0 >= cx1 || ry0 >= ry1 {
+        return;
+    }
+    let sstride = w as usize * 4;
     let dstride = fw as usize * 4;
+    let src = src_pm.data();
     let ddata = dst.data_mut();
-    for row in 0..h {
-        let py = y0 + row;
-        if py < 0 || py >= fh {
-            continue;
-        }
-        let srow = row as usize * w as usize * 4;
-        let drow = py as usize * dstride;
-        for col in 0..w {
-            let px = x0 + col;
-            if px < 0 || px >= fw {
-                continue;
-            }
-            let s = srow + col as usize * 4;
-            let o = drow + px as usize * 4;
-            let sa = src[s + 3];
-            if sa == 255 || ddata[o + 3] == 0 {
-                ddata[o..o + 4].copy_from_slice(&src[s..s + 4]);
+    let sbase = cx0 as usize * 4;
+    let cols = (cx1 - cx0) as usize * 4;
+    for row in ry0..ry1 {
+        let srow = row as usize * sstride + sbase;
+        let drow = (y0 + row) as usize * dstride + (x0 + cx0) as usize * 4;
+        // Pixel-chunk iterators: no per-pixel index arithmetic at all.
+        let spx = src[srow..srow + cols].as_chunks::<4>().0;
+        let dpx = ddata[drow..drow + cols].as_chunks_mut::<4>().0;
+        for (d, s) in dpx.iter_mut().zip(spx.iter()) {
+            let sa = s[3];
+            if sa == 255 || d[3] == 0 {
+                *d = *s;
             } else {
                 let inv = 255 - sa as u16;
                 for j in 0..4 {
-                    ddata[o + j] =
-                        (src[s + j] as u16 + ((ddata[o + j] as u16 * inv + 255) >> 8)) as u8;
+                    d[j] = (s[j] as u16 + ((d[j] as u16 * inv + 255) >> 8)) as u8;
                 }
             }
         }

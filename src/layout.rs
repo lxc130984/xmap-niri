@@ -253,6 +253,7 @@ pub fn build_row<'a>(
     let anchor_col = anchor_id.and_then(|id| columns.iter().find(|e| e.id == id).map(|e| e.col));
 
     let mut row = Row::default();
+    row.tiles.reserve(columns.len() + floats.len());
     let active = ws.active_window_id;
     // Workspace-x of the viewport's left edge, derived from any tiled window
     // that reports its viewport position. Needed to place floating windows in

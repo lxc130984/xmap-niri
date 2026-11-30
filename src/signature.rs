@@ -146,41 +146,42 @@ impl WordHash {
 }
 
 fn hash_workspace(h: &mut WordHash, ws: &Workspace) {
+    // Fields are packed into single hash steps: the accumulator chain is
+    // serial, so fewer steps matter more than fewer bytes.
     h.u64(ws.id);
-    h.u64(ws.idx as u64);
     h.hash(ws.name.as_deref().unwrap_or(""));
     h.hash(ws.output.as_deref().unwrap_or(""));
-    h.u64(ws.is_active as u64);
-    h.u64(ws.is_focused as u64);
-    h.u64(ws.active_window_id.unwrap_or(0));
+    h.u64(
+        ws.idx as u64
+            | (ws.is_active as u64) << 8
+            | (ws.is_focused as u64) << 9
+            | ws.active_window_id.unwrap_or(0) << 16,
+    );
 }
 
 fn hash_window(h: &mut WordHash, w: &Window) {
+    // Field pairs packed into single hash steps; the accumulator chain is
+    // serial, so halving the steps roughly halves the time.
     h.u64(w.id);
     h.hash(w.app_id.as_deref().unwrap_or(""));
-    h.u64(w.workspace_id.unwrap_or(0));
-    h.u64(w.is_focused as u64);
-    h.u64(w.is_floating as u64);
-    h.u64(w.layout.pos_in_scrolling_layout.map(|p| p.0).unwrap_or(0) as u64);
-    h.u64(w.layout.pos_in_scrolling_layout.map(|p| p.1).unwrap_or(0) as u64);
-    h.u64(w.layout.tile_size.0.to_bits());
-    h.u64(w.layout.tile_size.1.to_bits());
-    h.u64(w.layout.window_size.0 as u64);
-    h.u64(w.layout.window_size.1 as u64);
+    let pos = w.layout.pos_in_scrolling_layout.unwrap_or((0, 0));
     h.u64(
-        w.layout
-            .tile_pos_in_workspace_view
-            .map(|p| p.0.to_bits())
-            .unwrap_or(0),
+        w.workspace_id.unwrap_or(0)
+            | (w.is_focused as u64) << 32
+            | (w.is_floating as u64) << 33
+            | ((pos.0 as u64) & 0xff) << 40
+            | ((pos.1 as u64) & 0xff) << 48,
     );
+    h.u64(w.layout.tile_size.0.to_bits() | (w.layout.tile_size.1.to_bits()) << 32);
     h.u64(
-        w.layout
-            .tile_pos_in_workspace_view
-            .map(|p| p.1.to_bits())
-            .unwrap_or(0),
+        (w.layout.window_size.0 as u64 & 0xffff) | (w.layout.window_size.1 as u64 & 0xffff) << 16,
     );
-    h.u64(w.layout.window_offset_in_tile.0.to_bits());
-    h.u64(w.layout.window_offset_in_tile.1.to_bits());
+    let view = w.layout.tile_pos_in_workspace_view.unwrap_or((0.0, 0.0));
+    h.u64(view.0.to_bits() | (view.1.to_bits()) << 32);
+    h.u64(
+        w.layout.window_offset_in_tile.0.to_bits()
+            | (w.layout.window_offset_in_tile.1.to_bits()) << 32,
+    );
 }
 
 #[cfg(test)]

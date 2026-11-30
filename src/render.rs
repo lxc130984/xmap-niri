@@ -117,52 +117,68 @@ fn rounded_span(rect: RectI, r: i32, yy: i32) -> (i32, i32) {
 /// Write one horizontal span of a premultiplied BGRA color, blending over
 /// the destination like tiny-skia's lowp `source_over`:
 /// `out = src + (dst · (255 - src_a) + 255) >> 8`.
-fn fill_span(pm: &mut Pixmap, yy: i32, mut x0: i32, mut x1: i32, color: PremulBgra) {
-    let fw = pm.width() as i32;
-    let fh = pm.height() as i32;
-    if yy < 0 || yy >= fh {
-        return;
-    }
-    x0 = x0.max(0);
-    x1 = x1.min(fw);
-    if x0 >= x1 {
-        return;
-    }
-    let stride = fw as usize * 4;
-    let y = yy as usize;
+///
+/// `span` is the exact byte range of the span inside the frame row; frame
+/// clamping is hoisted to the callers, which already intersect with the
+/// canvas. Opaque colors are pure word-pattern stores; blended colors test
+/// two pixels per u64 — a transparent destination pair takes the pattern
+/// store in one shot, and a transparent single pixel takes the source
+/// unchanged (the blend formula yields exactly that).
+#[inline]
+fn write_span(span: &mut [u8], color: PremulBgra) {
     let src = color.word();
     let src32 = u32::from_le_bytes(src);
-    let data = pm.data_mut();
-    let row = &mut data[y * stride..(y + 1) * stride];
     if color.a == 255 {
-        // Opaque: pure pattern stores, word-sized when the span allows.
         let pat = src32 as u64 | ((src32 as u64) << 32);
-        let (words, tail) = row[x0 as usize * 4..x1 as usize * 4].as_chunks_mut::<8>();
+        let (words, tail) = span.as_chunks_mut::<8>();
         for w in words {
             w.copy_from_slice(&pat.to_le_bytes());
         }
         for px in tail.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&src);
         }
-    } else {
-        // Blended: a fully transparent destination pixel takes the source
-        // unchanged (the blend formula yields exactly that), so most pixels
-        // cost one load, one test and one store.
-        let inv = 255 - color.a as u16;
-        let over = |s: u8, d: u8| (s as u16 + ((d as u16 * inv + 255) >> 8)) as u8;
-        for px in row[x0 as usize * 4..x1 as usize * 4].as_chunks_mut::<4>().0 {
-            if px[3] == 0 {
-                px.copy_from_slice(&src);
-            } else {
-                *px = [
-                    over(color.b, px[0]),
-                    over(color.g, px[1]),
-                    over(color.r, px[2]),
-                    over(color.a, px[3]),
-                ];
+        return;
+    }
+    let inv = 255 - color.a as u16;
+    let over = |s: u8, d: u8| (s as u16 + ((d as u16 * inv + 255) >> 8)) as u8;
+    let blend_px = |px: &mut [u8; 4]| {
+        if px[3] == 0 {
+            px.copy_from_slice(&src);
+        } else {
+            *px = [
+                over(color.b, px[0]),
+                over(color.g, px[1]),
+                over(color.r, px[2]),
+                over(color.a, px[3]),
+            ];
+        }
+    };
+    let (pairs, tail) = span.as_chunks_mut::<8>();
+    for pair in pairs {
+        if u64::from_le_bytes(*pair) == 0 {
+            let pat = src32 as u64 | ((src32 as u64) << 32);
+            pair.copy_from_slice(&pat.to_le_bytes());
+        } else {
+            for px in pair.as_chunks_mut::<4>().0 {
+                blend_px(px);
             }
         }
     }
+    for px in tail.as_chunks_mut::<4>().0 {
+        blend_px(px);
+    }
+}
+
+/// Clip a device rect to the canvas once; returns the canvas dimensions and
+/// the clipped rect.
+fn clip_to_frame(pm: &Pixmap, rect: RectI) -> (i32, i32, RectI) {
+    let fw = pm.width() as i32;
+    let fh = pm.height() as i32;
+    let x0 = rect.0.max(0);
+    let y0 = rect.1.max(0);
+    let x1 = (rect.0 + rect.2).min(fw);
+    let y1 = (rect.1 + rect.3).min(fh);
+    (fw, fh, (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)))
 }
 
 fn intersect(a: RectI, b: Option<RectI>) -> RectI {
@@ -177,17 +193,33 @@ fn intersect(a: RectI, b: Option<RectI>) -> RectI {
 }
 
 /// Fill a device-pixel-aligned rounded rectangle.
+///
+/// The rect is clipped to the frame *before* the corner geometry is derived,
+/// so a shape straddling the widget edge gets its rounded corner re-anchored
+/// at the clipped edge rather than a straight continuation of the off-frame
+/// corner — invisible at minimap sizes, and fully-on-frame shapes are
+/// byte-identical to the old renderer.
 fn fill_rounded(pm: &mut Pixmap, rect: RectI, radius: i32, color: PremulBgra, clip: Option<RectI>) {
     let (x, y, w, h) = intersect(rect, clip);
     if w <= 0 || h <= 0 {
         return;
     }
+    let (fw, _, (x, y, w, h)) = clip_to_frame(pm, (x, y, w, h));
+    if w <= 0 || h <= 0 {
+        return;
+    }
     let r = radius.clamp(0, w / 2).min(h / 2);
-    for row in 0..h {
-        let (x0, x1) = rounded_span((x, y, w, h), r, y + row);
-        if x1 > x0 {
-            fill_span(pm, y + row, x0, x1, color);
+    let stride = fw as usize * 4;
+    let data = pm.data_mut();
+    for yy in y..y + h {
+        let (sx0, sx1) = rounded_span((x, y, w, h), r, yy);
+        if sx1 <= sx0 {
+            continue;
         }
+        // The rect is frame-clipped, so the span is in-frame by construction
+        // (corner insets only shrink it).
+        let off = yy as usize * stride + sx0 as usize * 4;
+        write_span(&mut data[off..off + (sx1 - sx0) as usize * 4], color);
     }
 }
 
@@ -218,6 +250,7 @@ fn stroke_rounded(
         ),
         clip,
     );
+    let (fw, _, outer) = clip_to_frame(pm, outer);
     let (_, oy, ow, oh) = outer;
     if ow <= 0 || oh <= 0 {
         return;
@@ -227,11 +260,18 @@ fn stroke_rounded(
     let iy = rect.1 + out;
     let iw = rect.2 - 2 * out;
     let ih = rect.3 - 2 * out;
-    let ri = ((radius as f32 - half).max(0.0) as i32)
-        .clamp(0, iw / 2)
-        .min(ih / 2);
-    for row in 0..oh {
-        let yy = oy + row;
+    // A rect thinner/taller than the stroke leaves no inner region; clamp
+    // only when one exists (i32::clamp panics when max < min).
+    let ri = if iw > 0 && ih > 0 {
+        ((radius as f32 - half).max(0.0) as i32)
+            .clamp(0, iw / 2)
+            .min(ih / 2)
+    } else {
+        0
+    };
+    let stride = fw as usize * 4;
+    let data = pm.data_mut();
+    for yy in oy..oy + oh {
         let (ox0, ox1) = rounded_span(outer, ro, yy);
         if ox1 <= ox0 {
             continue;
@@ -241,13 +281,23 @@ fn stroke_rounded(
         } else {
             (0, 0)
         };
+        let off = yy as usize * stride;
+        // Spans derive from the frame-clipped outer rect, so they stay
+        // in-frame. Band endpoints are clamped into the outer span: a tile
+        // partially off the frame clips the outer rect but not the inner
+        // one, and unclamped endpoints could invert the slice.
         if ix1 > ix0 {
-            fill_span(pm, yy, ox0, ix0.min(ox1), color);
+            let e = ix0.clamp(ox0, ox1) as usize * 4;
+            write_span(&mut data[off + ox0 as usize * 4..off + e], color);
             if ix1 < ox1 {
-                fill_span(pm, yy, ix1.max(ox0), ox1, color);
+                let s0 = ix1.clamp(ox0, ox1) as usize * 4;
+                write_span(&mut data[off + s0..off + ox1 as usize * 4], color);
             }
         } else {
-            fill_span(pm, yy, ox0, ox1, color);
+            write_span(
+                &mut data[off + ox0 as usize * 4..off + ox1 as usize * 4],
+                color,
+            );
         }
     }
 }
@@ -603,26 +653,25 @@ pub fn diff_bbox(prev: &[u8], next: &[u8], w: u32, h: u32) -> Option<(u32, u32, 
             continue; // identical row: SIMD memcmp beats any walk
         }
         // Byte index of the first / last differing byte in the row; the
-        // pixel index is byte / 4.
-        let first = match first_diff_block(prow, nrow) {
-            Some((block, base)) => {
-                base + block
-                    .iter()
-                    .zip(nrow[base..].iter())
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(0)
+        // pixel index is byte / 4. Rows differing at their very ends (fully
+        // changed frames, right-edge tile motion) are settled by one byte
+        // compare before any block scanning.
+        let n = prow.len();
+        let first = if prow[0] != nrow[0] {
+            0
+        } else {
+            match first_diff_byte(prow, nrow) {
+                Some(i) => i,
+                None => continue,
             }
-            None => continue,
         };
-        let last = match last_diff_block(prow, nrow) {
-            Some((block, base)) => {
-                base + block
-                    .iter()
-                    .zip(nrow[base..].iter())
-                    .rposition(|(a, b)| a != b)
-                    .unwrap_or(0)
+        let last = if prow[n - 1] != nrow[n - 1] {
+            n - 1
+        } else {
+            match last_diff_byte(prow, nrow) {
+                Some(i) => i,
+                None => continue,
             }
-            None => continue,
         };
         let row_lo = (first / 4) as u32;
         let row_hi = (last / 4) as u32;
@@ -639,38 +688,75 @@ pub fn diff_bbox(prev: &[u8], next: &[u8], w: u32, h: u32) -> Option<(u32, u32, 
     }
 }
 
-/// First 64-byte block that differs, with its byte offset — the caller walks
-/// it scalar-wise for the exact boundary byte.
-fn first_diff_block<'a>(a: &'a [u8], b: &[u8]) -> Option<(&'a [u8], usize)> {
-    let (blocks, _) = a.as_chunks::<64>();
-    for (i, block) in blocks.iter().enumerate() {
-        if *block != b[i * 64..i * 64 + 64] {
-            return Some((block, i * 64));
+/// Byte index of the first differing byte. Two levels: wide memcmp blocks
+/// skip the common head at SIMD speed, then a 16-byte pass (and at most a
+/// 16-byte scalar walk) pins the boundary inside the hit block.
+fn first_diff_byte(a: &[u8], b: &[u8]) -> Option<usize> {
+    const W: usize = 64;
+    let (blocks, _) = a.as_chunks::<W>();
+    for i in 0..blocks.len() {
+        let off = i * W;
+        if a[off..off + W] == b[off..off + W] {
+            continue;
+        }
+        let (subs, _) = a[off..off + W].as_chunks::<16>();
+        for j in 0..subs.len() {
+            let soff = off + j * 16;
+            if a[soff..soff + 16] == b[soff..soff + 16] {
+                continue;
+            }
+            return Some(
+                soff + a[soff..soff + 16]
+                    .iter()
+                    .zip(&b[soff..soff + 16])
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(0),
+            );
         }
     }
-    // Tail (rows are 4-byte aligned, so 0/4/..60 bytes remain).
-    let tail = a.len() - a.len() % 64;
-    if a[tail..] != b[tail..] {
-        Some((&a[tail..], tail))
-    } else {
-        None
-    }
+    let tail = a.len() - a.len() % W;
+    a[tail..]
+        .iter()
+        .zip(&b[tail..])
+        .position(|(x, y)| x != y)
+        .map(|p| tail + p)
 }
 
-/// Last 64-byte block that differs, with its byte offset.
-fn last_diff_block<'a>(a: &'a [u8], b: &[u8]) -> Option<(&'a [u8], usize)> {
-    let (blocks, _) = a.as_chunks::<64>();
-    for (i, block) in blocks.iter().enumerate().rev() {
-        if *block != b[i * 64..i * 64 + 64] {
-            return Some((block, i * 64));
+/// Byte index of the last differing byte — the mirror image of
+/// [`first_diff_byte`], with wider 128-byte blocks for the (usually long)
+/// common tail.
+fn last_diff_byte(a: &[u8], b: &[u8]) -> Option<usize> {
+    const W: usize = 128;
+    // The tail beyond the last full block is the RIGHTMOST region: a diff
+    // there always beats anything a block can report, so it is checked
+    // first — returning from a block hit without looking at the tail would
+    // under-report the box.
+    let tail = a.len() - a.len() % W;
+    if let Some(p) = a[tail..].iter().zip(&b[tail..]).rposition(|(x, y)| x != y) {
+        return Some(tail + p);
+    }
+    let (blocks, _) = a.as_chunks::<W>();
+    for i in (0..blocks.len()).rev() {
+        let off = i * W;
+        if a[off..off + W] == b[off..off + W] {
+            continue;
+        }
+        let (subs, _) = a[off..off + W].as_chunks::<16>();
+        for j in (0..subs.len()).rev() {
+            let soff = off + j * 16;
+            if a[soff..soff + 16] == b[soff..soff + 16] {
+                continue;
+            }
+            return Some(
+                soff + a[soff..soff + 16]
+                    .iter()
+                    .zip(&b[soff..soff + 16])
+                    .rposition(|(x, y)| x != y)
+                    .unwrap_or(15),
+            );
         }
     }
-    let tail = a.len() - a.len() % 64;
-    if a[tail..] != b[tail..] {
-        Some((&a[tail..], tail))
-    } else {
-        None
-    }
+    None
 }
 
 #[cfg(test)]
@@ -1454,6 +1540,42 @@ mod tests {
     }
 
     #[test]
+    fn shapes_partially_offscreen_do_not_panic() {
+        // Regression: stroke band endpoints derive from an inner rect that is
+        // NOT frame-clipped; a tile hanging off the left/top edge used to
+        // invert the write slice. Any placement must stay panic-free.
+        let mut pm = tiny_skia::Pixmap::new(32, 32).unwrap();
+        let opaque = PremulBgra {
+            b: 250,
+            g: 180,
+            r: 137,
+            a: 255,
+        };
+        let blended = PremulBgra {
+            b: 126,
+            g: 127,
+            r: 158,
+            a: 178,
+        };
+        for (x, y, w, h, r) in [
+            (-8, -4, 20, 16, 2),
+            (-10, 30, 40, 10, 2),
+            (28, 28, 20, 20, 4),
+            (-20, -20, 100, 100, 3),
+            // Thinner than the stroke: no inner region must exist.
+            (5, 5, 2, 20, 0),
+            (5, 5, 1, 1, 2),
+        ] {
+            stroke_rounded(&mut pm, (x, y, w, h), r, 2, opaque, None);
+            fill_rounded(&mut pm, (x, y, w, h), r, blended, None);
+            // Clipped variants (all-mode row clipping) too.
+            stroke_rounded(&mut pm, (x, y, w, h), r, 2, opaque, Some((4, 4, 24, 24)));
+            fill_rounded(&mut pm, (x, y, w, h), r, blended, Some((4, 4, 24, 24)));
+        }
+        assert!(pm.data().as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+    }
+
+    #[test]
     fn diff_bbox_tail_only_change_on_odd_width() {
         // Regression: a row that differs only in the final pixel of an
         // odd-width frame must be reported, not panic.
@@ -1461,6 +1583,27 @@ mod tests {
         let mut b = a.clone();
         b[3 * 20 + 4 * 4] = 255; // pixel (4, 3): last pixel of row 3
         assert_eq!(diff_bbox(&a, &b, 5, 4), Some((4, 3, 1, 1)));
+    }
+
+    #[test]
+    fn diff_bbox_tail_block_diff_beats_earlier_block() {
+        // Regression: the tail beyond the last 128-byte block is the
+        // rightmost region; a diff there must win over any earlier block
+        // even when the last full block also differs.
+        for w in [33u32, 100] {
+            let stride = w as usize * 4;
+            let a = vec![7u8; stride];
+            let mut b = a.clone();
+            b[1] ^= 0x55; // early byte
+            b[stride / 2] ^= 0x66; // inside the last full block
+            b[stride - 2] ^= 0x77; // tail region (stride % 128 > 0)
+            let want_x1 = (stride - 2) / 4;
+            assert_eq!(
+                diff_bbox(&a, &b, w, 1),
+                Some((0, 0, (want_x1 + 1) as u32, 1)),
+                "width {w}"
+            );
+        }
     }
 
     #[test]
